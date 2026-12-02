@@ -1,0 +1,300 @@
+// Esquema de datos Sumesa Analytics (Fase 1 SQLite local -> Migración directa a PostgreSQL en Fase 2)
+// Nota: Se evitan tipos exclusivos de SQLite para mantener compatibilidad directa con PostgreSQL.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+// Preparado para escalar a multi-marca en el futuro
+model Brand {
+  id             String          @id @default(cuid())
+  slug           String          @unique // p. ej. "fideos-sumesa"
+  name           String          // p. ej. "Fideos Sumesa"
+  timezone       String          @default("America/Guayaquil")
+  isActive       Boolean         @default(true)
+  createdAt      DateTime        @default(now())
+  updatedAt      DateTime        @updatedAt
+  socialAccounts SocialAccount[]
+  creators       Creator[]
+  monthlyGoals   MonthlyGoal[]
+  cronopostRows  CronopostEntry[]
+  auditNotes     DataDiscrepancy[]
+}
+
+model SocialAccount {
+  id                String                 @id @default(cuid())
+  brandId           String
+  brand             Brand                  @relation(fields: [brandId], references: [id], onDelete: Cascade)
+  platform          String                 // "instagram" | "facebook"
+  externalAccountId String                 // Page ID o IG Business Account ID
+  accountName       String
+  username          String?
+  isActive          Boolean                @default(true)
+  createdAt         DateTime               @default(now())
+  updatedAt         DateTime               @updatedAt
+  apiConnections    ApiConnection[]
+  rawExtractions    RawExtraction[]
+  monthlyMetrics    MonthlyAccountMetric[]
+  contentItems      ContentItem[]
+  demographics      AudienceDemographic[]
+
+  @@unique([platform, externalAccountId])
+  @@index([brandId, platform])
+}
+
+model ApiConnection {
+  id               String        @id @default(cuid())
+  socialAccountId  String
+  socialAccount    SocialAccount @relation(fields: [socialAccountId], references: [id], onDelete: Cascade)
+  authFlow         String        @default("facebook_login_business") // "facebook_login_business" | "instagram_login"
+  apiVersion       String        @default("v22.0")
+  scopes           String?       // JSON o lista separada por comas
+  tokenHint        String?       // Solo últimos 6 caracteres para mostrar en UI sin exponer secreto
+  encryptedToken   String?       // Reservado Fase 2 (cifrado AES-256-GCM en BD); en Fase 1 puede usar .env
+  tokenExpiresAt   DateTime?
+  status           String        @default("pending") // "connected" | "pending" | "expired" | "error"
+  lastValidatedAt  DateTime?
+  lastErrorMessage String?
+  createdAt        DateTime      @default(now())
+  updatedAt        DateTime      @updatedAt
+}
+
+// Almacenamiento bruto e inmutable de respuestas API y archivos CSV/Excel cargados
+model RawExtraction {
+  id              String        @id @default(cuid())
+  socialAccountId String?
+  socialAccount   SocialAccount? @relation(fields: [socialAccountId], references: [id], onDelete: SetNull)
+  sourceType      String        // "meta_api" | "csv_import" | "cronopost_import" | "manual" | "pdf_reference"
+  endpointOrFile  String        // Endpoint consultado o nombre original de archivo
+  checksumSha256  String        // Evita reimportar archivos duplicados
+  apiVersion      String?
+  periodStart     String?       // YYYY-MM-DD
+  periodEnd       String?       // YYYY-MM-DD
+  payloadJson     String        // JSON original o resumen normalizado serializado
+  status          String        @default("success") // "success" | "partial" | "failed"
+  errorMessage    String?
+  extractedAt     DateTime      @default(now())
+  createdByUserId String?       // Reservado Fase 2 (RBAC / Auditoría)
+
+  monthlyMetrics  MonthlyAccountMetric[]
+  contentSnapshots ContentMetricSnapshot[]
+
+  @@index([sourceType, checksumSha256])
+  @@index([periodStart, periodEnd])
+}
+
+// Métricas consolidadas por mes, plataforma y ámbito (panel global vs suma de piezas)
+model MonthlyAccountMetric {
+  id              String        @id @default(cuid())
+  socialAccountId String
+  socialAccount   SocialAccount @relation(fields: [socialAccountId], references: [id], onDelete: Cascade)
+  monthKey        String        // "2026-11"
+  platform        String        // "instagram" | "facebook"
+  sourceScope     String        // "account_panel" | "posts_aggregated" | "video_3s_daily" | "page_overview"
+  metricKey       String        // "views" | "reach" | "interactions" | "profile_visits" | "followers_close" | "follows" | "unfollows" | "net_growth" | "bio_link_taps" | "daily_viewers_sum" | "views_followers" | "views_non_followers" | "video_3s_views" | "posts_count" | "reels_views_approx" | "reels_interactions_approx" | "panel_viewers"
+  metricValue     Float?        // Null cuando el estado es "no_data" (S/D)
+  unit            String        @default("count") // "count" | "percent"
+  dataStatus      String        @default("real") // "real" | "partial" | "no_data" | "discrepancy"
+  sourceSystem    String        // "meta_api" | "csv_business_suite" | "manual" | "report_pdf_reference"
+  extractionId    String?
+  extraction      RawExtraction? @relation(fields: [extractionId], references: [id], onDelete: SetNull)
+  notes           String?
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+  updatedByUserId String?       // Reservado Fase 2
+
+  @@unique([socialAccountId, monthKey, sourceScope, metricKey])
+  @@index([monthKey, platform])
+}
+
+model Creator {
+  id          String           @id @default(cuid())
+  brandId     String
+  brand       Brand            @relation(fields: [brandId], references: [id], onDelete: Cascade)
+  fullName    String           // p. ej. "Juan Daniel Barriga"
+  displayName String           // p. ej. "Juan Daniel"
+  isInternal  Boolean          @default(false) // true para "Marca"
+  notes       String?
+  createdAt   DateTime         @default(now())
+  updatedAt   DateTime         @updatedAt
+  entries     CronopostEntry[]
+  contents    ContentItem[]
+
+  @@unique([brandId, fullName])
+}
+
+// Publicación o pieza extraída de Meta API o CSV histórico
+model ContentItem {
+  id                String                  @id @default(cuid())
+  socialAccountId   String
+  socialAccount     SocialAccount           @relation(fields: [socialAccountId], references: [id], onDelete: Cascade)
+  externalMediaId   String                  // ID real de Meta o hash determinístico si proviene de CSV sin ID
+  monthKey          String                  // "2026-11" (según fecha oficial de Meta en America/Guayaquil)
+  publishedAt       DateTime
+  contentType       String                  // "reel" | "post" | "carousel" | "video" | "story"
+  titleOrTopic      String?                 // Nombre corto para tabla de creadores (ej. "lasaña")
+  caption           String?
+  permalink         String?
+  isCollab          Boolean                 @default(false)
+  distribution      String                  @default("organic") // "organic" | "boosted" | "paid"
+  creatorId         String?
+  creator           Creator?                @relation(fields: [creatorId], references: [id], onDelete: SetNull)
+  territory         String?                 // Pilar editorial (ej. "Sumesa te resuelve")
+  productSku        String?                 // Producto / SKU
+  role              String?                 // Rol editorial
+  createdAt         DateTime                @default(now())
+  updatedAt         DateTime                @updatedAt
+
+  snapshots         ContentMetricSnapshot[]
+  cronopostEntry    CronopostEntry?
+  adInvestments     AdInvestment[]
+
+  @@unique([socialAccountId, externalMediaId])
+  @@index([monthKey])
+}
+
+model ContentMetricSnapshot {
+  id                String         @id @default(cuid())
+  contentItemId     String
+  contentItem       ContentItem    @relation(fields: [contentItemId], references: [id], onDelete: Cascade)
+  monthKey          String         // Mes de corte del snapshot
+  views             Int?
+  reach             Int?
+  interactions      Int?
+  likes             Int?
+  comments          Int?
+  shares            Int?
+  saves             Int?
+  video3sViews      Int?
+  followsAttributed Int?
+  sourceSystem      String         // "meta_api" | "csv_business_suite" | "manual" | "report_pdf_reference"
+  extractionId      String?
+  extraction        RawExtraction? @relation(fields: [extractionId], references: [id], onDelete: SetNull)
+  capturedAt        DateTime       @default(now())
+
+  @@unique([contentItemId, monthKey, sourceSystem])
+  @@index([monthKey])
+}
+
+// Grilla editorial "Cronopost" (14 columnas exactas observadas)
+model CronopostEntry {
+  id               String       @id @default(cuid())
+  brandId          String
+  brand            Brand        @relation(fields: [brandId], references: [id], onDelete: Cascade)
+  monthKey         String       // "2026-11"
+  monthLabel       String       // "NOV"
+  weekRange        String?      // "23-29 nov"
+  territory        String?      // TERRITORIO / Pilar
+  creatorId        String?
+  creator          Creator?     @relation(fields: [creatorId], references: [id], onDelete: SetNull)
+  personajeRaw     String       // PERSONAJE tal como viene en el Excel
+  role             String?      // ROL
+  formatPlanned    String?      // FORMATO
+  productSku       String?      // PRODUCTO / SKU
+  contentTopic     String       // CONTENIDO / TEMA
+  executionFocus   String?      // EJECUCIÓN / ENFOQUE (contiene Caption planeado)
+  ctaSuggested     String?      // CTA SUGERIDO
+  kpiPrincipal     String?      // KPI PRINCIPAL (ej. "Visualizaciones >=3.000; guardados >=8;")
+  plannedDateLabel String?      // Fecha de publicación en grilla (ej. "27 nov")
+  plannedDate      DateTime?
+  editorialStatus  String?      // ESTADO (ej. "Publicado", "Realizado / publicar")
+  manualResult     String?      // RESULTADO manual si existiera
+  contentItemId    String?      @unique
+  contentItem      ContentItem? @relation(fields: [contentItemId], references: [id], onDelete: SetNull)
+  matchConfidence  Float?       // Puntaje de emparejamiento automático (0..1)
+  matchStatus      String       @default("unmatched") // "auto_matched" | "confirmed" | "unmatched"
+  createdAt        DateTime     @default(now())
+  updatedAt        DateTime     @updatedAt
+  createdByUserId  String?      // Reservado Fase 2 (RBAC / Auditoría)
+  updatedByUserId  String?      // Reservado Fase 2 (RBAC / Auditoría)
+
+  adInvestments    AdInvestment[]
+
+  @@index([brandId, monthKey])
+}
+
+// Registro post-grid de inversión en pauta / promoción de publicaciones (requerido en Q3)
+model AdInvestment {
+  id               String          @id @default(cuid())
+  monthKey         String          // "2026-11"
+  contentItemId    String?
+  contentItem      ContentItem?    @relation(fields: [contentItemId], references: [id], onDelete: SetNull)
+  cronopostEntryId String?
+  cronopostEntry   CronopostEntry? @relation(fields: [cronopostEntryId], references: [id], onDelete: SetNull)
+  platform         String          // "instagram" | "facebook" | "both"
+  amountUsd        Float           // Monto invertido en USD
+  currency         String          @default("USD")
+  startDate        DateTime?
+  endDate          DateTime?
+  objective        String?         // Alcance, Interacciones, Visitas al perfil, Mensajes, etc.
+  audienceNote     String?         // Segmentación utilizada
+  paidViews        Int?            // Resultados atribuidos a pauta (opcional)
+  paidReach        Int?
+  details          String?         // Otros detalles libres
+  createdAt        DateTime        @default(now())
+  updatedAt        DateTime        @updatedAt
+  updatedByUserId  String?         // Reservado Fase 2
+
+  @@index([monthKey])
+}
+
+// Metas mensuales editables (Objetivos)
+model MonthlyGoal {
+  id           String   @id @default(cuid())
+  brandId      String
+  brand        Brand    @relation(fields: [brandId], references: [id], onDelete: Cascade)
+  monthKey     String   // "2026-11"
+  platform     String   // "instagram" | "facebook"
+  metricKey    String   // "posts_count" | "views" | "reach" | "interactions" | "follows" | "engagement_rate"
+  label        String   // Etiqueta legible (ej. "Publicaciones con datos")
+  targetBase   Float    // Meta base (ej. 35000)
+  targetGrowth Float?   // Meta de crecimiento (ej. 100000 para dic.)
+  unit         String   @default("count") // "count" | "percent"
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  @@unique([brandId, monthKey, platform, metricKey])
+  @@index([monthKey])
+}
+
+// Audiencia y horarios de actividad
+model AudienceDemographic {
+  id               String        @id @default(cuid())
+  socialAccountId  String
+  socialAccount    SocialAccount @relation(fields: [socialAccountId], references: [id], onDelete: Cascade)
+  monthKey         String        // "2026-11"
+  dimension        String        // "gender" | "age" | "country" | "language" | "active_hours"
+  segmentKey       String        // ej. "35-44", "Mujeres", "Ecuador", "Martes, miércoles y domingos"
+  percentage       Float?
+  countValue       Int?          // Solo si existe recuento real comparable
+  denominatorTotal Int?
+  highlightNote    String?       // ej. "18:00-21:00 hora Ecuador"
+  sourceSystem     String        @default("meta_api")
+  createdAt        DateTime      @default(now())
+  updatedAt        DateTime      @updatedAt
+
+  @@unique([socialAccountId, monthKey, dimension, segmentKey])
+  @@index([monthKey])
+}
+
+// Discrepancias, coberturas faltantes y notas metodológicas (Slide 17 / Auditoría)
+model DataDiscrepancy {
+  id          String   @id @default(cuid())
+  brandId     String
+  brand       Brand    @relation(fields: [brandId], references: [id], onDelete: Cascade)
+  monthKey    String
+  platform    String   // "instagram" | "facebook" | "both"
+  severity    String   @default("info") // "info" | "warning" | "discrepancy"
+  title       String
+  description String
+  status      String   @default("open") // "open" | "documented" | "resolved"
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@index([brandId, monthKey])
+}
