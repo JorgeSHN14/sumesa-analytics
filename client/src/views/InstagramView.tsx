@@ -1,10 +1,12 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { KpiCard } from '../components/KpiCard';
 import { ReportSectionHeader } from '../components/ReportSectionHeader';
 import { InsightStrip } from '../components/InsightStrip';
 import { SourceSplitBar } from '../components/SourceSplitBar';
 import { MonthlyBarChart } from '../components/MonthlyBarChart';
 import { AudienceAgeChart } from '../components/AudienceAgeChart';
+import { AudienceManualEditor } from '../components/AudienceManualEditor';
+import { DailyBusinessSuitePanel } from '../components/DailyBusinessSuitePanel';
 import { api } from '../api/client';
 import {
   formatDecimalEs,
@@ -17,6 +19,7 @@ import {
 interface InstagramViewProps {
   data: any;
   monthKey: string;
+  isMonthLocked?: boolean;
   onSelectMonth: (monthKey: string) => void;
   onRefresh: () => void;
 }
@@ -24,11 +27,29 @@ interface InstagramViewProps {
 export const InstagramView: React.FC<InstagramViewProps> = ({
   data,
   monthKey,
+  isMonthLocked = false,
   onSelectMonth,
   onRefresh
 }) => {
   const [editingPanel, setEditingPanel] = useState(false);
   const [savingPanel, setSavingPanel] = useState(false);
+  const [selectedAudienceDate, setSelectedAudienceDate] = useState<string>('');
+  const [dailyViewData, setDailyViewData] = useState<any>(null);
+
+  useEffect(() => {
+    setSelectedAudienceDate('');
+    setDailyViewData(null);
+  }, [monthKey]);
+
+  const handleSelectAudienceDate = async (dateStr: string) => {
+    setSelectedAudienceDate(dateStr);
+    if (!dateStr) {
+      setDailyViewData(null);
+      return;
+    }
+    const res = await api.getInstagram(monthKey, dateStr);
+    setDailyViewData(res);
+  };
   const [panelForm, setPanelForm] = useState({
     views: '',
     followers_close: '',
@@ -96,13 +117,15 @@ export const InstagramView: React.FC<InstagramViewProps> = ({
       ? currPoint.views / maxPrevPoint.views
       : null;
 
-  const genderWomen = data.audience.gender.find((g: any) => g.segmentKey.toLowerCase().includes('mujer'));
-  const genderMen = data.audience.gender.find((g: any) => g.segmentKey.toLowerCase().includes('hombre'));
-  const mainCountry = data.audience.country[0];
-  const mainLang = data.audience.language[0];
-  const activeHours = data.audience.activeHours[0];
+  const activeAudience = dailyViewData?.audience || data.audience;
+  const genderWomen = activeAudience.gender.find((g: any) => g.segmentKey.toLowerCase().includes('mujer'));
+  const genderMen = activeAudience.gender.find((g: any) => g.segmentKey.toLowerCase().includes('hombre'));
+  const mainCountry = activeAudience.country[0];
+  const mainLang = activeAudience.language[0];
+  const activeHours = activeAudience.activeHours[0];
+  const declaredShare = activeAudience.genderDeclaredShare;
 
-  const age25_54 = data.audience.age
+  const age25_54 = activeAudience.age
     .filter((a: any) => ['25-34', '35-44', '45-54'].includes(a.segmentKey))
     .reduce((sum: number, a: any) => sum + (a.percentage ?? 0), 0);
 
@@ -117,10 +140,12 @@ export const InstagramView: React.FC<InstagramViewProps> = ({
           rightSlot={
             <button
               type="button"
+              disabled={isMonthLocked}
+              title={isMonthLocked ? 'Mes cerrado: reabre para ajustar' : undefined}
               onClick={openPanelEditor}
-              className="rounded border border-[#123D80] px-3 py-1.5 text-xs font-semibold text-[#123D80] hover:bg-[#EFF4FA]"
+              className="rounded border border-[#123D80] px-3 py-1.5 text-xs font-semibold text-[#123D80] hover:bg-[#EFF4FA] disabled:opacity-50"
             >
-              Completar / ajustar panel manual
+              {isMonthLocked ? 'Panel bloqueado (mes cerrado)' : 'Completar / ajustar panel manual'}
             </button>
           }
         />
@@ -214,16 +239,32 @@ export const InstagramView: React.FC<InstagramViewProps> = ({
 
         {panel.reelsViewsApprox !== null && (
           <p className="mt-4 text-sm font-bold text-[#092D63]">
-            Reels: ~{formatIntEs(panel.reelsViewsApprox)} vistas y ~{formatIntEs(panel.reelsInteractionsApprox)} interacciones; principal formato de exposición.
+            Reels: {formatIntEs(panel.reelsViewsApprox)} vistas
+            {panel.reelsInteractionsApprox !== null
+              ? ` y ${formatIntEs(panel.reelsInteractionsApprox)} interacciones`
+              : ''}
+            ; principal formato de exposición.
+            {(panel.postsViews !== null || panel.storiesViews !== null) && (
+              <span className="ml-2 font-normal text-[#53677E]">
+                (Posts: {panel.postsViews !== null ? formatIntEs(panel.postsViews) : 'S/D'} · Stories:{' '}
+                {panel.storiesViews !== null ? formatIntEs(panel.storiesViews) : 'S/D'})
+              </span>
+            )}
           </p>
         )}
 
         {panel.panelViewers !== null && (
           <InsightStrip
             variant="cream"
-            text={`${formatIntEs(panel.panelViewers)} espectadores reportados en el panel; no se confirma equivalencia con alcance único mensual.`}
+            text={
+              panel.panelViewersSource === 'meta_api'
+                ? `Alcance único de cuenta reportado por Meta API (tarjeta «Alcance» en Business Suite, ventana ≤ 30 días): ${formatIntEs(panel.panelViewers)} cuentas alcanzadas.`
+                : `${formatIntEs(panel.panelViewers)} espectadores reportados en el panel; no se confirma equivalencia con alcance único mensual.`
+            }
           />
         )}
+
+        <DailyBusinessSuitePanel platform="instagram" monthKey={monthKey} cards={data.dailyBusinessSuite} />
       </section>
 
       {/* SECCIÓN 2: HISTÓRICO MENSUAL IG (Slide 5) */}
@@ -328,27 +369,95 @@ export const InstagramView: React.FC<InstagramViewProps> = ({
 
       {/* SECCIÓN 4: AUDIENCIA (Slide 8) */}
       <section className="border-t border-slate-200 pt-8">
-        <ReportSectionHeader
-          eyebrow="FIDEOS SUMESA / INSTAGRAM · AUDIENCIA"
-          title="Perfil de comunidad y horarios de actividad"
-          subtitle="Perfil de seguidores del panel profesional; orienta la planificación, no demuestra hábitos de compra."
+        <AudienceManualEditor
+          key={monthKey}
+          monthKey={monthKey}
+          monthLabel={currTitle}
+          isLocked={isMonthLocked}
+          audience={data.audience}
+          onSaved={onRefresh}
         />
+
+        {(data.audienceMeta?.availableDates?.length > 0 || data.dailyFollowersSeries?.length > 0) && (
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded border border-slate-200 bg-[#EFF4FA]/70 px-3.5 py-2 text-xs text-[#092D63]">
+            <div className="flex flex-wrap items-center gap-3">
+              {data.audienceMeta?.availableDates?.length > 0 && (
+                <span>
+                  <strong>Capturas diarias de audiencia en {currTitle}:</strong> {data.audienceMeta.availableDates.length} día(s) guardado(s)
+                  {data.audienceMeta.latestCapturedDate ? ` (última: ${data.audienceMeta.latestCapturedDate})` : ''}
+                </span>
+              )}
+              {data.dailyFollowersSeries?.length > 0 && (
+                <span className="text-[#53677E]">
+                  · <strong>Seguidores diarios capturados:</strong> {data.dailyFollowersSeries.length} corte(s) (último:{' '}
+                  {formatIntEs(data.dailyFollowersSeries[data.dailyFollowersSeries.length - 1].value)} el{' '}
+                  {data.dailyFollowersSeries[data.dailyFollowersSeries.length - 1].date})
+                </span>
+              )}
+            </div>
+            {data.audienceMeta?.availableDates?.length > 0 && (
+              <label className="flex items-center gap-2 font-semibold text-[#123D80]">
+                Corte por día:
+                <select
+                  value={selectedAudienceDate}
+                  onChange={(e) => handleSelectAudienceDate(e.target.value)}
+                  className="rounded border border-slate-300 bg-white px-2 py-1 text-xs text-[#092D63]"
+                >
+                  <option value="">Cierre consolidado del mes</option>
+                  {data.audienceMeta.availableDates.map((d: string) => (
+                    <option key={d} value={d}>
+                      Foto del día {d}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
+          </div>
+        )}
 
         <div className="grid grid-cols-1 gap-8 lg:grid-cols-12">
           <div className="space-y-5 lg:col-span-5">
             <div className="grid grid-cols-2 gap-4">
               <KpiCard
                 label={genderWomen ? genderWomen.segmentKey : 'Mujeres'}
-                value={genderWomen ? `${formatIntEs(genderWomen.percentage)}%` : 'S/D'}
-                subtext={genderMen ? `${genderMen.segmentKey}: ${formatIntEs(genderMen.percentage)}%` : 'Hombres: S/D'}
+                value={genderWomen ? `${formatDecimalEs(genderWomen.percentage, 1)}%` : 'S/D'}
+                subtext={
+                  genderMen
+                    ? `${genderMen.segmentKey}: ${formatDecimalEs(genderMen.percentage, 1)}%${
+                        declaredShare
+                          ? ` · No esp.: ${formatDecimalEs(declaredShare.unknownPct, 1)}% (${formatDecimalEs(declaredShare.womenPct, 1)}%/${formatDecimalEs(declaredShare.menPct, 1)}% declarado)`
+                          : ''
+                      }`
+                    : 'Hombres: S/D'
+                }
               />
               <KpiCard
                 variant="cream"
                 label={mainCountry ? mainCountry.segmentKey : 'País principal'}
-                value={mainCountry ? `${formatIntEs(mainCountry.percentage)}%` : 'S/D'}
+                value={mainCountry ? `${formatDecimalEs(mainCountry.percentage, 1)}%` : 'S/D'}
                 subtext={mainLang ? `Idioma ${mainLang.segmentKey.toLowerCase()}: ${formatDecimalEs(mainLang.percentage, 1)}%` : 'Idioma: S/D'}
               />
             </div>
+
+            {activeAudience.country.length > 1 && (
+              <div className="text-xs text-[#53677E]">
+                <span className="font-semibold text-[#123D80]">Principales ubicaciones: </span>
+                {activeAudience.country
+                  .slice(0, 5)
+                  .map((c: any) => `${c.segmentKey} ${formatDecimalEs(c.percentage, 1)}%`)
+                  .join(' · ')}
+              </div>
+            )}
+
+            {activeAudience.city?.length > 0 && (
+              <div className="text-xs text-[#53677E]">
+                <span className="font-semibold text-[#123D80]">Principales ciudades: </span>
+                {activeAudience.city
+                  .slice(0, 5)
+                  .map((c: any) => `${c.segmentKey} ${formatDecimalEs(c.percentage, 1)}%`)
+                  .join(' · ')}
+              </div>
+            )}
 
             {age25_54 > 0 && (
               <p className="text-lg font-bold text-[#092D63]">
@@ -375,9 +484,9 @@ export const InstagramView: React.FC<InstagramViewProps> = ({
 
           <div className="lg:col-span-7">
             <div className="mb-3 text-xs font-bold uppercase tracking-wider text-[#123D80]">
-              EDADES DE LA COMUNIDAD
+              EDADES DE LA COMUNIDAD{selectedAudienceDate ? ` (${selectedAudienceDate})` : ''}
             </div>
-            <AudienceAgeChart segments={data.audience.age} />
+            <AudienceAgeChart segments={activeAudience.age} />
           </div>
         </div>
       </section>

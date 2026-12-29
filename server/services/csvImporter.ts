@@ -1,6 +1,8 @@
 import crypto from 'node:crypto';
 import { parse } from 'csv-parse/sync';
 import { prisma } from '../db';
+import { getActiveBrandAndAccounts } from './accountResolver';
+import { assertNoLockedMonths, getLockedMonthsSet } from './closureService';
 
 export type CsvImportMode = 'preview' | 'commit';
 
@@ -280,6 +282,21 @@ export async function processMetaCsvImport(options: CsvImportOptions): Promise<P
   }
   parsedDates.sort();
 
+  const candidateMonths = Array.from(
+    new Set(
+      parsedDates.length > 0
+        ? parsedDates.map((d) => options.defaultMonthKey || d.slice(0, 7))
+        : [options.defaultMonthKey || toMonthKeyEcuador(new Date())]
+    )
+  );
+  const lockedSet = await getLockedMonthsSet(undefined, candidateMonths);
+  const lockedFound = candidateMonths.filter((m) => lockedSet.has(m));
+  if (lockedFound.length > 0) {
+    warnings.push(
+      `Mes(es) cerrado(s) en expediente (${lockedFound.join(', ')}): debes reabrir el cierre mensual antes de confirmar esta importación.`
+    );
+  }
+
   const preview: ParsedCsvPreview = {
     checksumSha256,
     isDuplicate: Boolean(existingDup),
@@ -309,12 +326,9 @@ export async function processMetaCsvImport(options: CsvImportOptions): Promise<P
     throw new Error('Debes especificar la plataforma (Instagram o Facebook) para importar este CSV.');
   }
 
-  const brand = await prisma.brand.findFirst({ where: { slug: 'fideos-sumesa' } });
-  if (!brand) throw new Error('Marca base Fideos Sumesa no encontrada.');
-
-  const account = await prisma.socialAccount.findFirst({
-    where: { brandId: brand.id, platform: detectedPlatform }
-  });
+  const { brand, igAccount, fbAccount } = await getActiveBrandAndAccounts();
+  await assertNoLockedMonths(candidateMonths, 'Importar CSV Business Suite');
+  const account = detectedPlatform === 'instagram' ? igAccount : fbAccount;
   if (!account) throw new Error(`Cuenta ${detectedPlatform} no configurada en base de datos.`);
 
   const raw = await prisma.rawExtraction.create({

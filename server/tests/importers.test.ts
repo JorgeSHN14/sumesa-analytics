@@ -1,6 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { chunkDateRange } from '../services/metaClient';
+import {
+  chunkDateRange,
+  chunkIgAccountRanges,
+  sanitizeMetaPayload,
+  shiftMetaEndTimeToEcuadorDate
+} from '../services/metaClient';
 import {
   buildCronopostFingerprint,
   deriveShortCreatorAlias,
@@ -72,4 +77,21 @@ test('buildCronopostFingerprint distingue dos piezas del mismo creador/tema en d
   });
   assert.notEqual(fp1, fp2);
   assert.equal(fp1, fpDup);
+});
+
+test('chunkIgAccountRanges divide meses de 31 días sin exceder 30 días y alinea meses <=30 días', () => {
+  const chunks = chunkIgAccountRanges('2026-10-01', '2026-11-30');
+  // Octubre (31 días) -> 2 chunks ([01..28], [29..31]); Noviembre (30 días) -> 1 chunk ([01..30])
+  assert.equal(chunks.length, 3);
+  assert.deepEqual(chunks[0], { monthKey: '2026-10', start: '2026-10-01', end: '2026-10-28', isFullMonthSingleCall: false });
+  assert.deepEqual(chunks[1], { monthKey: '2026-10', start: '2026-10-29', end: '2026-10-31', isFullMonthSingleCall: false });
+  assert.deepEqual(chunks[2], { monthKey: '2026-11', start: '2026-11-01', end: '2026-11-30', isFullMonthSingleCall: true });
+});
+
+test('shiftMetaEndTimeToEcuadorDate asigna el cierre exclusivo al día real medido y sanitiza tokens', () => {
+  assert.equal(shiftMetaEndTimeToEcuadorDate('2026-12-01T08:00:00+0000'), '2026-11-30');
+  assert.equal(shiftMetaEndTimeToEcuadorDate('2026-09-14T07:00:00+0000'), '2026-09-13');
+  const scrubbed = sanitizeMetaPayload({ paging: { next: 'https://graph.facebook.com/v22.0/x?access_token=EAAB12345&limit=25' } });
+  assert.ok(!scrubbed.includes('EAAB12345'));
+  assert.ok(scrubbed.includes('access_token=[REDACTED]'));
 });

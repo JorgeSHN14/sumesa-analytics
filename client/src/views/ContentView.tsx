@@ -1,17 +1,24 @@
 import React, { useState } from 'react';
-import { DollarSign, Edit3, Link2, Plus, Trash2 } from 'lucide-react';
+import { DollarSign, Download, Edit3, Link2, Plus, Trash2 } from 'lucide-react';
 import { ReportSectionHeader } from '../components/ReportSectionHeader';
 import { InsightStrip } from '../components/InsightStrip';
 import { api } from '../api/client';
+import { downloadExportFile } from '../utils/download';
 import { formatDecimalEs, formatIntEs, formatMonthTitleEs, formatPctEs } from '../utils/formatters';
 
 interface ContentViewProps {
   data: any;
   monthKey: string;
+  isMonthLocked?: boolean;
   onRefresh: () => void;
 }
 
-export const ContentView: React.FC<ContentViewProps> = ({ data, monthKey, onRefresh }) => {
+export const ContentView: React.FC<ContentViewProps> = ({
+  data,
+  monthKey,
+  isMonthLocked = false,
+  onRefresh
+}) => {
   const [filterTerritory, setFilterTerritory] = useState<string>('ALL');
   const [filterSku, setFilterSku] = useState<string>('ALL');
   const [adModalTarget, setAdModalTarget] = useState<{
@@ -291,10 +298,24 @@ export const ContentView: React.FC<ContentViewProps> = ({ data, monthKey, onRefr
             <div className="flex flex-wrap gap-2">
               <button
                 type="button"
-                onClick={openCreateCrono}
-                className="inline-flex items-center gap-1.5 rounded bg-[#123D80] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#092D63]"
+                onClick={() =>
+                  void downloadExportFile(
+                    api.exportCsvUrl('cronopost', monthKey),
+                    `sumesa_cronopost_${monthKey}.csv`
+                  )
+                }
+                className="inline-flex items-center gap-1.5 rounded border border-[#123D80]/40 bg-white px-3 py-1.5 text-xs font-semibold text-[#123D80] hover:bg-[#EFF4FA]"
               >
-                <Plus className="h-3.5 w-3.5" /> Agregar fila Cronopost
+                <Download className="h-3.5 w-3.5" /> CSV Cronopost
+              </button>
+              <button
+                type="button"
+                disabled={isMonthLocked}
+                title={isMonthLocked ? 'Mes cerrado: reabre para agregar filas' : undefined}
+                onClick={openCreateCrono}
+                className="inline-flex items-center gap-1.5 rounded bg-[#123D80] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#092D63] disabled:opacity-50"
+              >
+                <Plus className="h-3.5 w-3.5" /> {isMonthLocked ? 'Cronopost bloqueado' : 'Agregar fila Cronopost'}
               </button>
               <select
                 value={filterTerritory}
@@ -422,6 +443,7 @@ export const ContentView: React.FC<ContentViewProps> = ({ data, monthKey, onRefr
                         ) : (
                           <button
                             type="button"
+                            disabled={isMonthLocked}
                             onClick={() =>
                               setAdModalTarget({
                                 title: row.contentTopic,
@@ -431,7 +453,7 @@ export const ContentView: React.FC<ContentViewProps> = ({ data, monthKey, onRefr
                                 existingAds: row.adInvestments ?? []
                               })
                             }
-                            className="inline-flex items-center gap-1 rounded border border-[#123D80]/40 bg-white px-2 py-1 text-[11px] font-semibold text-[#123D80] hover:bg-[#EFF4FA]"
+                            className="inline-flex items-center gap-1 rounded border border-[#123D80]/40 bg-white px-2 py-1 text-[11px] font-semibold text-[#123D80] hover:bg-[#EFF4FA] disabled:opacity-50"
                           >
                             <Plus className="h-3 w-3" /> Registrar pauta
                           </button>
@@ -441,9 +463,10 @@ export const ContentView: React.FC<ContentViewProps> = ({ data, monthKey, onRefr
                         <div className="flex items-center gap-1">
                           <Link2 className="h-3.5 w-3.5 text-[#53677E] shrink-0" />
                           <select
+                            disabled={isMonthLocked}
                             value={row.contentItemId || ''}
                             onChange={(e) => handleLinkCronopost(row.id, e.target.value)}
-                            className="w-full rounded border border-slate-300 bg-white px-2 py-1 text-[11px]"
+                            className="w-full rounded border border-slate-300 bg-white px-2 py-1 text-[11px] disabled:bg-slate-100"
                           >
                             <option value="">Sin vincular</option>
                             {data.items.map((it: any) => (
@@ -458,17 +481,19 @@ export const ContentView: React.FC<ContentViewProps> = ({ data, monthKey, onRefr
                         <div className="inline-flex items-center gap-1">
                           <button
                             type="button"
+                            disabled={isMonthLocked}
                             onClick={() => openEditCrono(row)}
-                            className="rounded p-1 text-[#123D80] hover:bg-blue-100"
-                            title="Editar fila del Cronopost"
+                            className="rounded p-1 text-[#123D80] hover:bg-blue-100 disabled:opacity-40"
+                            title={isMonthLocked ? 'Mes cerrado' : 'Editar fila del Cronopost'}
                           >
                             <Edit3 className="h-3.5 w-3.5" />
                           </button>
                           <button
                             type="button"
+                            disabled={isMonthLocked}
                             onClick={() => handleDeleteCrono(row)}
-                            className="rounded p-1 text-rose-600 hover:bg-rose-50"
-                            title="Eliminar fila del Cronopost"
+                            className="rounded p-1 text-rose-600 hover:bg-rose-50 disabled:opacity-40"
+                            title={isMonthLocked ? 'Mes cerrado' : 'Eliminar fila del Cronopost'}
                           >
                             <Trash2 className="h-3.5 w-3.5" />
                           </button>
@@ -490,6 +515,20 @@ export const ContentView: React.FC<ContentViewProps> = ({ data, monthKey, onRefr
           title="Detalle completo de publicaciones del mes"
           subtitle="Asigna creador o registra inversión en pauta directamente sobre cualquier publicación de Instagram o Facebook."
           showMiniGoldBar={false}
+          rightSlot={
+            <button
+              type="button"
+              onClick={() =>
+                void downloadExportFile(
+                  api.exportCsvUrl('content', monthKey),
+                  `sumesa_piezas_creadores_${monthKey}.csv`
+                )
+              }
+              className="inline-flex items-center gap-1.5 rounded border border-[#123D80] bg-white px-3 py-1.5 text-xs font-semibold text-[#123D80] hover:bg-[#EFF4FA]"
+            >
+              <Download className="h-3.5 w-3.5" /> CSV Piezas & Creadores
+            </button>
+          }
         />
         <div className="sumesa-card overflow-x-auto border border-[#DEDEDE]">
           <table className="w-full text-left text-xs">
@@ -517,9 +556,10 @@ export const ContentView: React.FC<ContentViewProps> = ({ data, monthKey, onRefr
                   </td>
                   <td className="px-3 py-2.5">
                     <select
+                      disabled={isMonthLocked}
                       value={it.creatorId || ''}
                       onChange={(e) => handleAssignCreator(it.id, e.target.value)}
-                      className="rounded border border-slate-300 bg-white px-2 py-1 text-xs"
+                      className="rounded border border-slate-300 bg-white px-2 py-1 text-xs disabled:bg-slate-100"
                     >
                       <option value="">Sin asignar</option>
                       {data.creators.map((c: any) => (
@@ -535,6 +575,7 @@ export const ContentView: React.FC<ContentViewProps> = ({ data, monthKey, onRefr
                   <td className="px-3 py-2.5">
                     <button
                       type="button"
+                      disabled={isMonthLocked}
                       onClick={() =>
                         setAdModalTarget({
                           title: it.titleOrTopic,
@@ -544,7 +585,7 @@ export const ContentView: React.FC<ContentViewProps> = ({ data, monthKey, onRefr
                           existingAds: it.adInvestments ?? []
                         })
                       }
-                      className={`rounded px-2 py-1 text-[11px] font-semibold border ${
+                      className={`rounded px-2 py-1 text-[11px] font-semibold border disabled:opacity-50 ${
                         it.totalBoostUsd > 0
                           ? 'bg-[#FFF2C6] text-[#092D63] border-[#F4D87A]'
                           : 'bg-white text-[#53677E] border-slate-300 hover:border-[#123D80]'

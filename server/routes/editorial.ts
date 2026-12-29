@@ -2,6 +2,13 @@ import { FastifyInstance } from 'fastify';
 import { prisma } from '../db';
 import { calcNetFollowerGrowth } from '../services/metricsEngine';
 import { deriveShortCreatorAlias, parsePlannedDate } from '../services/cronopostImporter';
+import { getActiveBrandAndAccounts } from '../services/accountResolver';
+import {
+  assertMonthNotLocked,
+  getMonthClosureDetail,
+  listYearClosures,
+  setMonthClosureLock
+} from '../services/closureService';
 
 export async function editorialRoutes(fastify: FastifyInstance) {
   // Crear / actualizar meta mensual
@@ -18,6 +25,7 @@ export async function editorialRoutes(fastify: FastifyInstance) {
   }>('/api/editorial/goals', async (req) => {
     const brand = await prisma.brand.findFirst({ where: { slug: 'fideos-sumesa' } });
     if (!brand) throw new Error('Marca base no encontrada.');
+    await assertMonthNotLocked(req.body.monthKey, 'Guardar meta mensual');
     const platform = req.body.platform || 'instagram';
 
     const goal = await prisma.monthlyGoal.upsert({
@@ -62,6 +70,9 @@ export async function editorialRoutes(fastify: FastifyInstance) {
       distribution?: string;
     };
   }>('/api/editorial/content/:id', async (req) => {
+    const existing = await prisma.contentItem.findUnique({ where: { id: req.params.id }, select: { monthKey: true } });
+    if (!existing) throw new Error('Publicación no encontrada.');
+    await assertMonthNotLocked(existing.monthKey, 'Editar metadatos de publicación');
     const updated = await prisma.contentItem.update({
       where: { id: req.params.id },
       data: {
@@ -84,6 +95,7 @@ export async function editorialRoutes(fastify: FastifyInstance) {
   }>('/api/editorial/cronopost/:id/link', async (req) => {
     const entry = await prisma.cronopostEntry.findUnique({ where: { id: req.params.id } });
     if (!entry) throw new Error('Fila de Cronopost no encontrada.');
+    await assertMonthNotLocked(entry.monthKey, 'Vincular fila del Cronopost');
 
     const updated = await prisma.cronopostEntry.update({
       where: { id: req.params.id },
@@ -130,6 +142,7 @@ export async function editorialRoutes(fastify: FastifyInstance) {
   }>('/api/editorial/cronopost', async (req) => {
     const brand = await prisma.brand.findFirst({ where: { slug: 'fideos-sumesa' } });
     if (!brand) throw new Error('Marca base no encontrada.');
+    await assertMonthNotLocked(req.body.monthKey, 'Crear fila del Cronopost');
 
     const personaje = (req.body.personajeRaw || 'Marca').trim();
     const alias = deriveShortCreatorAlias(personaje);
@@ -200,6 +213,10 @@ export async function editorialRoutes(fastify: FastifyInstance) {
     if (!existing) throw new Error('Fila de Cronopost no encontrada.');
 
     const targetMonthKey = req.body.monthKey || existing.monthKey;
+    await assertMonthNotLocked(existing.monthKey, 'Editar fila del Cronopost');
+    if (targetMonthKey !== existing.monthKey) {
+      await assertMonthNotLocked(targetMonthKey, 'Mover fila del Cronopost');
+    }
     let creatorId = existing.creatorId;
     if (req.body.personajeRaw !== undefined) {
       const personaje = req.body.personajeRaw.trim() || 'Marca';
@@ -263,6 +280,7 @@ export async function editorialRoutes(fastify: FastifyInstance) {
   fastify.delete<{ Params: { id: string } }>('/api/editorial/cronopost/:id', async (req) => {
     const existing = await prisma.cronopostEntry.findUnique({ where: { id: req.params.id } });
     if (!existing) throw new Error('Fila de Cronopost no encontrada.');
+    await assertMonthNotLocked(existing.monthKey, 'Eliminar fila del Cronopost');
     await prisma.cronopostEntry.delete({ where: { id: req.params.id } });
     return { deleted: true };
   });
@@ -284,6 +302,7 @@ export async function editorialRoutes(fastify: FastifyInstance) {
       details?: string | null;
     };
   }>('/api/editorial/ad-investments', async (req) => {
+    await assertMonthNotLocked(req.body.monthKey, 'Registrar inversión en pauta');
     const created = await prisma.adInvestment.create({
       data: {
         monthKey: req.body.monthKey,
@@ -314,6 +333,7 @@ export async function editorialRoutes(fastify: FastifyInstance) {
   fastify.delete<{ Params: { id: string } }>('/api/editorial/ad-investments/:id', async (req) => {
     const existing = await prisma.adInvestment.findUnique({ where: { id: req.params.id } });
     if (!existing) throw new Error('Registro de pauta no encontrado.');
+    await assertMonthNotLocked(existing.monthKey, 'Eliminar inversión en pauta');
 
     await prisma.adInvestment.delete({ where: { id: req.params.id } });
 
@@ -339,11 +359,9 @@ export async function editorialRoutes(fastify: FastifyInstance) {
       metrics: Record<string, number | null>;
     };
   }>('/api/editorial/panel-manual', async (req) => {
-    const brand = await prisma.brand.findFirst({ where: { slug: 'fideos-sumesa' } });
-    if (!brand) throw new Error('Marca base no encontrada.');
-    const account = await prisma.socialAccount.findFirst({
-      where: { brandId: brand.id, platform: req.body.platform }
-    });
+    await assertMonthNotLocked(req.body.monthKey, 'Actualizar panel manual');
+    const { igAccount, fbAccount } = await getActiveBrandAndAccounts();
+    const account = req.body.platform === 'instagram' ? igAccount : fbAccount;
     if (!account) throw new Error(`Cuenta ${req.body.platform} no encontrada.`);
 
     const payload = { ...req.body.metrics };
@@ -383,5 +401,133 @@ export async function editorialRoutes(fastify: FastifyInstance) {
     }
 
     return { updated };
+  });
+
+  // Carga manual / ajuste de Audiencia IG (Idioma, Horarios activos o demografía desde app móvil)
+  fastify.post<{
+    Body: {
+      monthKey: string;
+      gender?: { womenPct?: number | null; menPct?: number | null };
+      country?: { name?: string; percentage?: number | null };
+      language?: { name?: string; percentage?: number | null };
+      activeHours?: { daysLabel?: string; timeSlotLabel?: string };
+      ageDistribution?: Record<string, number | null>;
+    };
+  }>('/api/editorial/audience-manual', async (req) => {
+    await assertMonthNotLocked(req.body.monthKey, 'Actualizar audiencia manual');
+    const { igAccount } = await getActiveBrandAndAccounts();
+    if (!igAccount) throw new Error('Cuenta de Instagram no encontrada.');
+
+    const { monthKey, gender, country, language, activeHours, ageDistribution } = req.body;
+    let updated = 0;
+
+    const upsertDemo = async (
+      dimension: string,
+      segmentKey: string,
+      percentage: number | null,
+      highlightNote?: string | null
+    ) => {
+      await prisma.audienceDemographic.upsert({
+        where: {
+          socialAccountId_monthKey_dimension_segmentKey: {
+            socialAccountId: igAccount.id,
+            monthKey,
+            dimension,
+            segmentKey
+          }
+        },
+        update: {
+          percentage,
+          highlightNote: highlightNote ?? null,
+          countValue: null,
+          denominatorTotal: null,
+          sourceSystem: 'manual'
+        },
+        create: {
+          socialAccountId: igAccount.id,
+          monthKey,
+          dimension,
+          segmentKey,
+          percentage,
+          highlightNote: highlightNote ?? null,
+          sourceSystem: 'manual'
+        }
+      });
+      updated += 1;
+    };
+
+    if (gender) {
+      const hasWomen = typeof gender.womenPct === 'number' && !Number.isNaN(gender.womenPct);
+      const hasMen = typeof gender.menPct === 'number' && !Number.isNaN(gender.menPct);
+      if (hasWomen) await upsertDemo('gender', 'Mujeres', Number(gender.womenPct!.toFixed(1)));
+      if (hasMen) await upsertDemo('gender', 'Hombres', Number(gender.menPct!.toFixed(1)));
+      if (hasWomen && hasMen && gender.womenPct! + gender.menPct! >= 98) {
+        await prisma.audienceDemographic.deleteMany({
+          where: {
+            socialAccountId: igAccount.id,
+            monthKey,
+            dimension: 'gender',
+            segmentKey: { in: ['U', 'No especificado'] }
+          }
+        });
+      }
+    }
+
+    if (country?.name?.trim() && typeof country.percentage === 'number' && !Number.isNaN(country.percentage)) {
+      await upsertDemo('country', country.name.trim(), Number(country.percentage.toFixed(1)));
+    }
+
+    if (language?.name?.trim() && typeof language.percentage === 'number' && !Number.isNaN(language.percentage)) {
+      await prisma.audienceDemographic.deleteMany({
+        where: { socialAccountId: igAccount.id, monthKey, dimension: 'language' }
+      });
+      await upsertDemo('language', language.name.trim(), Number(language.percentage.toFixed(1)));
+    }
+
+    if (activeHours?.daysLabel?.trim()) {
+      await prisma.audienceDemographic.deleteMany({
+        where: { socialAccountId: igAccount.id, monthKey, dimension: 'active_hours' }
+      });
+      await upsertDemo(
+        'active_hours',
+        activeHours.daysLabel.trim(),
+        null,
+        activeHours.timeSlotLabel?.trim() || null
+      );
+    }
+
+    if (ageDistribution) {
+      for (const [bracket, pct] of Object.entries(ageDistribution)) {
+        if (typeof pct === 'number' && !Number.isNaN(pct)) {
+          await upsertDemo('age', bracket, Number(pct.toFixed(1)));
+        }
+      }
+    }
+
+    return { updated };
+  });
+
+  // Consultar cierres mensuales del año y detalle del mes activo
+  fastify.get<{ Querystring: { year?: string } }>('/api/editorial/closures', async (req) => {
+    const year = req.query.year || '2026';
+    const rows = await listYearClosures(year);
+    return { year, closures: rows };
+  });
+
+  fastify.get<{ Params: { monthKey: string } }>('/api/editorial/closures/:monthKey', async (req) => {
+    return getMonthClosureDetail(req.params.monthKey);
+  });
+
+  // Cerrar (bloquear) o reabrir un mes
+  fastify.post<{
+    Params: { monthKey: string };
+    Body: { isLocked: boolean; notes?: string | null };
+  }>('/api/editorial/closures/:monthKey/lock', async (req) => {
+    const detail = await setMonthClosureLock({
+      monthKey: req.params.monthKey,
+      isLocked: Boolean(req.body?.isLocked),
+      notes: req.body?.notes
+    });
+    return { closure: detail };
   });
 }

@@ -13,8 +13,11 @@
     "start": "node dist/server/index.js",
     "db:generate": "prisma generate",
     "db:push": "prisma db push",
+    "db:pg:sync": "node scripts/sync-pg-schema.mjs",
+    "build:pg": "node scripts/sync-pg-schema.mjs && prisma generate --schema=prisma/schema.postgresql.prisma && npm run build",
+    "start:pg": "prisma db push --schema=prisma/schema.postgresql.prisma && node dist/server/index.js",
     "db:seed": "tsx prisma/seed.ts",
-    "test": "tsx --test server/tests/metricsEngine.test.ts server/tests/importers.test.ts"
+    "test": "tsx --test server/tests/metricsEngine.test.ts server/tests/importers.test.ts server/tests/scheduler.test.ts server/tests/closureAndExport.test.ts"
   },
   "dependencies": {
     "@fastify/cors": "^10.0.2",

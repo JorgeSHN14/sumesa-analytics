@@ -5,9 +5,15 @@ import { importCronopostFile } from '../services/cronopostImporter';
 import {
   getPublicMetaStatus,
   saveLocalMetaEnvConfig,
-  syncFromMetaApi,
   testMetaConnection
 } from '../services/metaClient';
+import { getRuntimeMetaCredentials } from '../services/syncConfigService';
+import {
+  evaluateAndMaybeRunScheduled,
+  getSchedulerStatusSummary,
+  launchExtractionRun
+} from '../services/scheduler';
+import { resolveMetricConflict } from '../services/conflictService';
 
 export async function syncRoutes(fastify: FastifyInstance) {
   fastify.get('/api/sync/meta/status', async () => {
@@ -20,6 +26,14 @@ export async function syncRoutes(fastify: FastifyInstance) {
       pageId?: string;
       igAccountId?: string;
       accessToken?: string;
+      isEnabled?: boolean;
+      syncScope?: 'snapshots_only' | 'full_current_month';
+      windowStartMinute?: number;
+      windowEndMinute?: number;
+      cutoffHour?: number;
+      retryIntervalMinutes?: number;
+      rollingLookbackDays?: number;
+      cronSecret?: string;
     };
   }>('/api/sync/meta/config', async (req) => {
     return saveLocalMetaEnvConfig(req.body);
@@ -29,20 +43,101 @@ export async function syncRoutes(fastify: FastifyInstance) {
     return await testMetaConnection();
   });
 
+  fastify.get('/api/sync/scheduler/status', async () => {
+    return getSchedulerStatusSummary();
+  });
+
+  fastify.post<{
+    Headers: { 'x-cron-secret'?: string };
+    Querystring: { secret?: string };
+  }>('/api/sync/scheduler/tick', async (req, reply) => {
+    const cfg = await getRuntimeMetaCredentials();
+    const provided = (req.headers['x-cron-secret'] || req.query.secret || '').toString().trim();
+    if (!cfg.cronSecret || provided !== cfg.cronSecret) {
+      return reply.status(401).send({ error: 'Token cron no autorizado (x-cron-secret inválido).' });
+    }
+    return evaluateAndMaybeRunScheduled('external_cron');
+  });
+
   fastify.post<{
     Body: {
+      mode?: 'snapshots_only' | 'daily_auto' | 'custom_range';
       monthKey?: string;
       startDate?: string;
       endDate?: string;
       platforms?: Array<'instagram' | 'facebook'>;
     };
-  }>('/api/sync/meta/extract', async (req) => {
-    return await syncFromMetaApi({
-      monthKey: req.body.monthKey,
-      startDate: req.body.startDate,
-      endDate: req.body.endDate,
-      platforms: req.body.platforms && req.body.platforms.length > 0 ? req.body.platforms : ['instagram', 'facebook']
+  }>('/api/sync/meta/extract', async (req, reply) => {
+    const run = await launchExtractionRun({
+      triggerType: 'manual',
+      mode: req.body?.mode,
+      monthKey: req.body?.monthKey,
+      startDate: req.body?.startDate,
+      endDate: req.body?.endDate,
+      platforms:
+        req.body?.platforms && req.body.platforms.length > 0
+          ? req.body.platforms
+          : ['instagram', 'facebook']
     });
+    return reply.status(202).send({ accepted: true, run });
+  });
+
+  fastify.get<{ Querystring: { limit?: string; status?: string } }>('/api/sync/runs', async (req) => {
+    const limit = Math.max(1, Math.min(100, Number(req.query.limit || 30)));
+    const statusFilter = req.query.status && req.query.status !== 'all' ? req.query.status : undefined;
+    const runs = await prisma.extractionRun.findMany({
+      where: statusFilter ? { status: statusFilter } : undefined,
+      orderBy: { startedAt: 'desc' },
+      take: limit
+    });
+    return { runs };
+  });
+
+  fastify.get<{ Params: { id: string } }>('/api/sync/runs/:id/logs', async (req) => {
+    const [run, logs] = await Promise.all([
+      prisma.extractionRun.findUnique({ where: { id: req.params.id } }),
+      prisma.syncLogEntry.findMany({
+        where: { runId: req.params.id },
+        orderBy: { createdAt: 'asc' },
+        take: 400
+      })
+    ]);
+    return { run, logs };
+  });
+
+  fastify.get<{ Querystring: { level?: string; limit?: string } }>('/api/sync/logs/recent', async (req) => {
+    const limit = Math.max(1, Math.min(300, Number(req.query.limit || 120)));
+    const levelFilter = req.query.level && req.query.level !== 'all' ? req.query.level : undefined;
+    const logs = await prisma.syncLogEntry.findMany({
+      where: levelFilter ? { level: levelFilter } : undefined,
+      orderBy: { createdAt: 'desc' },
+      take: limit,
+      include: {
+        run: {
+          select: { triggerType: true, operationalDate: true, status: true }
+        }
+      }
+    });
+    return { logs };
+  });
+
+  fastify.get<{ Querystring: { status?: string } }>('/api/sync/conflicts', async (req) => {
+    const status = req.query.status;
+    const conflicts = await prisma.metricConflict.findMany({
+      where: status && status !== 'all' ? { status } : undefined,
+      orderBy: [{ status: 'asc' }, { monthKey: 'desc' }, { updatedAt: 'desc' }],
+      take: 100
+    });
+    return { conflicts };
+  });
+
+  fastify.post<{
+    Params: { id: string };
+    Body: { decision: 'kept_existing' | 'accepted_incoming'; note?: string };
+  }>('/api/sync/conflicts/:id/resolve', async (req) => {
+    const decision = req.body.decision === 'accepted_incoming' ? 'accepted_incoming' : 'kept_existing';
+    const updated = await resolveMetricConflict(req.params.id, decision, { note: req.body.note });
+    return { conflict: updated };
   });
 
   fastify.post('/api/import/csv', async (req, reply) => {
@@ -87,7 +182,6 @@ export async function syncRoutes(fastify: FastifyInstance) {
     });
   });
 
-  // Limpia los datos de referencia del PDF (report_pdf_reference) cuando el usuario ya cargó sus CSV o Meta API reales
   fastify.post('/api/sync/cleanup-pdf-reference', async () => {
     const [delMetrics, delSnaps, delDemo, delRaw] = await Promise.all([
       prisma.monthlyAccountMetric.deleteMany({ where: { sourceSystem: 'report_pdf_reference' } }),
@@ -96,7 +190,6 @@ export async function syncRoutes(fastify: FastifyInstance) {
       prisma.rawExtraction.deleteMany({ where: { sourceType: 'pdf_reference' } })
     ]);
 
-    // Eliminar solo ContentItem huérfanos que eran del seed PDF y no tienen snapshots reales ni inversiones
     const orphanItems = await prisma.contentItem.findMany({
       where: {
         externalMediaId: { startsWith: 'pdf-' },

@@ -11,14 +11,24 @@ import {
   getPreviousMonthKey
 } from '../services/metricsEngine';
 import { evaluatePieceKpi } from '../services/cronopostImporter';
+import { getActiveBrandAndAccounts } from '../services/accountResolver';
+import { getOperationalContext } from '../services/timeUtils';
+import { buildDailyBusinessSuiteCards } from '../services/dailyCards';
+import { getMonthClosureDetail, listYearClosures } from '../services/closureService';
 
-async function getBrandAndAccounts() {
-  const brand = await prisma.brand.findFirst({ where: { slug: 'fideos-sumesa' } });
-  if (!brand) throw new Error('Marca base Fideos Sumesa no inicializada.');
-  const accounts = await prisma.socialAccount.findMany({ where: { brandId: brand.id } });
-  const igAccount = accounts.find((a) => a.platform === 'instagram') ?? null;
-  const fbAccount = accounts.find((a) => a.platform === 'facebook') ?? null;
-  return { brand, igAccount, fbAccount };
+function buildContinuousMonths(startYm: string, endYm: string): string[] {
+  const list: string[] = [];
+  let y = Number(startYm.slice(0, 4));
+  let m = Number(startYm.slice(5, 7));
+  while (`${y}-${String(m).padStart(2, '0')}` <= endYm) {
+    list.push(`${y}-${String(m).padStart(2, '0')}`);
+    m += 1;
+    if (m > 12) {
+      m = 1;
+      y += 1;
+    }
+  }
+  return list;
 }
 
 function toMetricMap(
@@ -40,16 +50,33 @@ export async function dashboardRoutes(fastify: FastifyInstance) {
   fastify.get<{ Querystring: { month?: string } }>('/api/dashboard/overview', async (req) => {
     const monthKey = req.query.month || '2026-11';
     const prevMonthKey = getPreviousMonthKey(monthKey);
-    const { brand, igAccount, fbAccount } = await getBrandAndAccounts();
+    const { brand, igAccount, fbAccount } = await getActiveBrandAndAccounts();
+    const { operationalMonthKey } = getOperationalContext(new Date());
 
-    const allMonthsRows = await prisma.monthlyAccountMetric.findMany({
-      select: { monthKey: true },
-      distinct: ['monthKey'],
-      orderBy: { monthKey: 'desc' }
-    });
-    const availableMonths = Array.from(new Set(['2026-12', ...allMonthsRows.map((m) => m.monthKey), monthKey])).sort().reverse();
+    const [allMonthsRows, dailyMonthsRows, pendingConflictsCount] = await Promise.all([
+      prisma.monthlyAccountMetric.findMany({
+        select: { monthKey: true },
+        distinct: ['monthKey'],
+        orderBy: { monthKey: 'desc' }
+      }),
+      prisma.dailyAccountMetric.findMany({
+        select: { monthKey: true },
+        distinct: ['monthKey'],
+        orderBy: { monthKey: 'desc' }
+      }),
+      prisma.metricConflict.count({ where: { status: 'pending' } })
+    ]);
+    const maxMonth = [operationalMonthKey, '2026-12', monthKey, ...allMonthsRows.map((m) => m.monthKey)]
+      .sort()
+      .reverse()[0];
+    const continuous = buildContinuousMonths('2026-01', maxMonth);
+    const availableMonths = Array.from(
+      new Set([...continuous, ...allMonthsRows.map((m) => m.monthKey), ...dailyMonthsRows.map((m) => m.monthKey), monthKey])
+    )
+      .sort()
+      .reverse();
 
-    const [igCurrRows, igPrevRows, fbCurrRows, fbPrevRows, igPieces, discrepancies] = await Promise.all([
+    const [igCurrRows, igPrevRows, fbCurrRows, fbPrevRows, igPieces, discrepancies, currClosureRow] = await Promise.all([
       igAccount ? prisma.monthlyAccountMetric.findMany({ where: { socialAccountId: igAccount.id, monthKey } }) : Promise.resolve([]),
       igAccount ? prisma.monthlyAccountMetric.findMany({ where: { socialAccountId: igAccount.id, monthKey: prevMonthKey } }) : Promise.resolve([]),
       fbAccount ? prisma.monthlyAccountMetric.findMany({ where: { socialAccountId: fbAccount.id, monthKey } }) : Promise.resolve([]),
@@ -66,6 +93,9 @@ export async function dashboardRoutes(fastify: FastifyInstance) {
       prisma.dataDiscrepancy.findMany({
         where: { brandId: brand.id, monthKey },
         orderBy: { createdAt: 'desc' }
+      }),
+      prisma.monthlyClosure.findUnique({
+        where: { brandId_monthKey: { brandId: brand.id, monthKey } }
       })
     ]);
 
@@ -83,8 +113,17 @@ export async function dashboardRoutes(fastify: FastifyInstance) {
     const reachPrev = getVal(igPrev, 'posts_aggregated', 'reach');
     const interactions = getVal(igCurr, 'posts_aggregated', 'interactions');
     const interactionsPrev = getVal(igPrev, 'posts_aggregated', 'interactions');
-    const follows = getVal(igCurr, 'posts_aggregated', 'follows');
-    const followsPrev = getVal(igPrev, 'posts_aggregated', 'follows');
+    const followsPost = getVal(igCurr, 'posts_aggregated', 'follows');
+    const followsPostPrev = getVal(igPrev, 'posts_aggregated', 'follows');
+    const followsPanel = getVal(igCurr, 'account_panel', 'follows');
+    const followsPanelPrev = getVal(igPrev, 'account_panel', 'follows');
+    const isFollowsAccountFallback = followsPost === null && followsPanel !== null;
+    const follows = isFollowsAccountFallback ? followsPanel : followsPost;
+    const followsPrev = isFollowsAccountFallback ? followsPanelPrev : followsPostPrev;
+    const followsSource = isFollowsAccountFallback
+      ? getSrc(igCurr, 'account_panel', 'follows')
+      : getSrc(igCurr, 'posts_aggregated', 'follows');
+    const followsScopeLabel = isFollowsAccountFallback ? 'Nivel cuenta (API)' : null;
     const postsCount = getVal(igCurr, 'posts_aggregated', 'posts_count') ?? (igPieces.length > 0 ? igPieces.length : null);
 
     const engagementRate = calcEngagementOverReach(interactions, reach);
@@ -114,12 +153,24 @@ export async function dashboardRoutes(fastify: FastifyInstance) {
       monthKey,
       prevMonthKey,
       availableMonths,
+      pendingConflictsCount,
+      closure: {
+        isLocked: Boolean(currClosureRow?.isLocked),
+        lockedAt: currClosureRow?.lockedAt ? currClosureRow.lockedAt.toISOString() : null,
+        notes: currClosureRow?.notes ?? null
+      },
       instagram: {
         postsCount,
         views: { value: views, deltaPct: calcPctVariation(views, viewsPrev), source: getSrc(igCurr, 'posts_aggregated', 'views') },
         reach: { value: reach, deltaPct: calcPctVariation(reach, reachPrev), source: getSrc(igCurr, 'posts_aggregated', 'reach') },
         interactions: { value: interactions, deltaPct: calcPctVariation(interactions, interactionsPrev), source: getSrc(igCurr, 'posts_aggregated', 'interactions') },
-        follows: { value: follows, deltaPct: calcPctVariation(follows, followsPrev), source: getSrc(igCurr, 'posts_aggregated', 'follows') },
+        follows: {
+          value: follows,
+          deltaPct: calcPctVariation(follows, followsPrev),
+          source: followsSource,
+          isAccountFallback: isFollowsAccountFallback,
+          scopeLabel: followsScopeLabel
+        },
         engagementRate
       },
       creatorsHighlight: {
@@ -137,14 +188,25 @@ export async function dashboardRoutes(fastify: FastifyInstance) {
     };
   });
 
-  fastify.get<{ Querystring: { month?: string } }>('/api/dashboard/instagram', async (req) => {
+  fastify.get<{ Querystring: { month?: string; audienceDate?: string } }>('/api/dashboard/instagram', async (req) => {
     const monthKey = req.query.month || '2026-11';
+    const audienceDateParam = req.query.audienceDate?.trim() || null;
     const prevMonthKey = getPreviousMonthKey(monthKey);
     const year = monthKey.split('-')[0];
-    const { igAccount } = await getBrandAndAccounts();
+    const { igAccount } = await getActiveBrandAndAccounts();
     if (!igAccount) throw new Error('Cuenta Instagram no encontrada.');
 
-    const [currRows, prevRows, yearRows, baselineRows, allPrePieces, currPieces, audienceRows] = await Promise.all([
+    const [
+      currRows,
+      prevRows,
+      yearRows,
+      baselineRows,
+      allPrePieces,
+      currPieces,
+      audienceRows,
+      dailyDatesRaw,
+      igDailyRows
+    ] = await Promise.all([
       prisma.monthlyAccountMetric.findMany({ where: { socialAccountId: igAccount.id, monthKey } }),
       prisma.monthlyAccountMetric.findMany({ where: { socialAccountId: igAccount.id, monthKey: prevMonthKey } }),
       prisma.monthlyAccountMetric.findMany({
@@ -171,8 +233,46 @@ export async function dashboardRoutes(fastify: FastifyInstance) {
       }),
       prisma.audienceDemographic.findMany({
         where: { socialAccountId: igAccount.id, monthKey }
+      }),
+      prisma.dailyAudienceSnapshot.findMany({
+        where: { socialAccountId: igAccount.id, monthKey },
+        select: { capturedDate: true },
+        distinct: ['capturedDate'],
+        orderBy: { capturedDate: 'desc' }
+      }),
+      prisma.dailyAccountMetric.findMany({
+        where: {
+          socialAccountId: igAccount.id,
+          monthKey
+        },
+        orderBy: { metricDate: 'asc' }
       })
     ]);
+    const dailyFollowersRows = igDailyRows.filter(
+      (r) => r.sourceScope === 'account_panel' && r.metricKey === 'followers_close'
+    );
+
+    const availableAudienceDates = dailyDatesRaw.map((d) => d.capturedDate);
+    const activeAudienceDate =
+      audienceDateParam && availableAudienceDates.includes(audienceDateParam)
+        ? audienceDateParam
+        : null;
+    const dailySnapshotRows = activeAudienceDate
+      ? await prisma.dailyAudienceSnapshot.findMany({
+          where: { socialAccountId: igAccount.id, capturedDate: activeAudienceDate }
+        })
+      : [];
+    const effectiveDemoRows =
+      activeAudienceDate && dailySnapshotRows.length > 0
+        ? [
+            ...dailySnapshotRows.map((d) => ({
+              ...d,
+              monthKey: d.monthKey,
+              highlightNote: null as string | null
+            })),
+            ...audienceRows.filter((a) => a.dimension === 'language' || a.dimension === 'active_hours')
+          ]
+        : audienceRows;
 
     const curr = toMetricMap(currRows);
     const prev = toMetricMap(prevRows);
@@ -262,9 +362,13 @@ export async function dashboardRoutes(fastify: FastifyInstance) {
         viewsFollowers,
         viewsNonFollowers,
         reelsViewsApprox: get(curr, 'account_panel', 'reels_views_approx'),
+        postsViews: get(curr, 'account_panel', 'posts_views'),
+        storiesViews: get(curr, 'account_panel', 'stories_views'),
         reelsInteractionsApprox: get(curr, 'account_panel', 'reels_interactions_approx'),
-        panelViewers: get(curr, 'account_panel', 'panel_viewers')
+        panelViewers: get(curr, 'account_panel', 'panel_viewers'),
+        panelViewersSource: curr.get('account_panel:panel_viewers')?.sourceSystem ?? null
       },
+      dailyBusinessSuite: buildDailyBusinessSuiteCards('instagram', monthKey, igDailyRows, curr, prev),
       monthlySeries,
       comparisonTable,
       viewsPerPost: {
@@ -276,13 +380,86 @@ export async function dashboardRoutes(fastify: FastifyInstance) {
         )
       },
       benchmarksTable,
-      audience: {
-        gender: audienceRows.filter((a) => a.dimension === 'gender'),
-        country: audienceRows.filter((a) => a.dimension === 'country'),
-        language: audienceRows.filter((a) => a.dimension === 'language'),
-        age: audienceRows.filter((a) => a.dimension === 'age'),
-        activeHours: audienceRows.filter((a) => a.dimension === 'active_hours')
-      }
+      audience: (() => {
+        const ageOrder = ['13-17', '18-24', '25-34', '35-44', '45-54', '55-64', '65+'];
+        const countryLabels: Record<string, string> = {
+          EC: 'Ecuador',
+          US: 'Estados Unidos',
+          ES: 'España',
+          VE: 'Venezuela',
+          CO: 'Colombia',
+          PE: 'Perú',
+          CL: 'Chile',
+          MX: 'México',
+          AR: 'Argentina',
+          CA: 'Canadá',
+          IT: 'Italia'
+        };
+        const sortByPct = <T extends { percentage: number | null }>(rows: T[]) =>
+          [...rows].sort((a, b) => (b.percentage ?? -1) - (a.percentage ?? -1));
+
+        const gender = sortByPct(
+          effectiveDemoRows
+            .filter((a) => a.dimension === 'gender')
+            .map((a) => ({
+              ...a,
+              segmentKey: a.segmentKey === 'U' ? 'No especificado' : a.segmentKey
+            }))
+        );
+        const country = sortByPct(
+          effectiveDemoRows
+            .filter((a) => a.dimension === 'country')
+            .map((a) => ({
+              ...a,
+              segmentKey: countryLabels[a.segmentKey] ?? a.segmentKey
+            }))
+        );
+        const city = sortByPct(effectiveDemoRows.filter((a) => a.dimension === 'city'));
+        const language = sortByPct(effectiveDemoRows.filter((a) => a.dimension === 'language'));
+        const age = [...effectiveDemoRows.filter((a) => a.dimension === 'age')].sort((a, b) => {
+          const ia = ageOrder.indexOf(a.segmentKey);
+          const ib = ageOrder.indexOf(b.segmentKey);
+          if (ia !== -1 && ib !== -1) return ia - ib;
+          if (ia !== -1) return -1;
+          if (ib !== -1) return 1;
+          return a.segmentKey.localeCompare(b.segmentKey);
+        });
+        const activeHours = effectiveDemoRows.filter((a) => a.dimension === 'active_hours');
+
+        const wRow = gender.find((g) => g.segmentKey.toLowerCase().includes('mujer'));
+        const mRow = gender.find((g) => g.segmentKey.toLowerCase().includes('hombre'));
+        const uRow = gender.find((g) => g.segmentKey.toLowerCase().includes('no especificado'));
+        const wBase = wRow?.countValue ?? wRow?.percentage ?? null;
+        const mBase = mRow?.countValue ?? mRow?.percentage ?? null;
+        const declaredTotal = wBase !== null && mBase !== null ? wBase + mBase : 0;
+        const genderDeclaredShare =
+          declaredTotal > 0 && wBase !== null && mBase !== null && uRow
+            ? {
+                womenPct: Number(((wBase / declaredTotal) * 100).toFixed(1)),
+                menPct: Number(((mBase / declaredTotal) * 100).toFixed(1)),
+                unknownPct: uRow.percentage ?? null
+              }
+            : null;
+
+        return {
+          gender,
+          country,
+          city,
+          language,
+          age,
+          activeHours,
+          genderDeclaredShare
+        };
+      })(),
+      audienceMeta: {
+        availableDates: availableAudienceDates,
+        activeDate: activeAudienceDate,
+        latestCapturedDate: availableAudienceDates[0] || null
+      },
+      dailyFollowersSeries: dailyFollowersRows.map((r) => ({
+        date: r.metricDate,
+        value: r.metricValue
+      }))
     };
   });
 
@@ -290,10 +467,10 @@ export async function dashboardRoutes(fastify: FastifyInstance) {
     const monthKey = req.query.month || '2026-11';
     const prevMonthKey = getPreviousMonthKey(monthKey);
     const year = monthKey.split('-')[0];
-    const { fbAccount } = await getBrandAndAccounts();
+    const { fbAccount } = await getActiveBrandAndAccounts();
     if (!fbAccount) throw new Error('Cuenta Facebook no encontrada.');
 
-    const [currRows, prevRows, yearRows, videos] = await Promise.all([
+    const [currRows, prevRows, yearRows, videos, fbDailyRows] = await Promise.all([
       prisma.monthlyAccountMetric.findMany({ where: { socialAccountId: fbAccount.id, monthKey } }),
       prisma.monthlyAccountMetric.findMany({ where: { socialAccountId: fbAccount.id, monthKey: prevMonthKey } }),
       prisma.monthlyAccountMetric.findMany({
@@ -309,6 +486,10 @@ export async function dashboardRoutes(fastify: FastifyInstance) {
         where: { socialAccountId: fbAccount.id, monthKey },
         include: { snapshots: { where: { monthKey } }, adInvestments: true },
         orderBy: { publishedAt: 'desc' }
+      }),
+      prisma.dailyAccountMetric.findMany({
+        where: { socialAccountId: fbAccount.id, monthKey },
+        orderBy: { metricDate: 'asc' }
       })
     ]);
 
@@ -331,6 +512,16 @@ export async function dashboardRoutes(fastify: FastifyInstance) {
     const v3sCurr = get(curr, 'video_3s_daily', 'video_3s_views');
     const v3sPrev = get(prev, 'video_3s_daily', 'video_3s_views');
 
+    const sumVidField = (fn: (s: (typeof videos)[number]['snapshots'][number] | undefined) => number | null | undefined) => {
+      const vals = videos.map((v) => fn(v.snapshots[0])).filter((x): x is number => typeof x === 'number');
+      return vals.length > 0 ? vals.reduce((a, b) => a + b, 0) : null;
+    };
+
+    const videoInteractionsSum = sumVidField((s) => s?.interactions);
+    const videoReactionsSum = sumVidField((s) => s?.likes);
+    const videoCommentsSum = sumVidField((s) => s?.comments);
+    const videoSharesSum = sumVidField((s) => s?.shares);
+
     return {
       monthKey,
       prevMonthKey,
@@ -338,16 +529,16 @@ export async function dashboardRoutes(fastify: FastifyInstance) {
       video3sDeltaPct: calcPctVariation(v3sCurr, v3sPrev),
       organicActivity: {
         video3sViews: v3sCurr,
-        interactions: get(curr, 'page_overview', 'video_3s_interactions') ?? videos.reduce((acc, v) => acc + (v.snapshots[0]?.interactions ?? 0), 0),
-        reactions: get(curr, 'page_overview', 'video_3s_reactions'),
-        comments: get(curr, 'page_overview', 'video_3s_comments'),
-        shares: get(curr, 'page_overview', 'video_3s_shares'),
+        interactions: get(curr, 'page_overview', 'video_3s_interactions') ?? videoInteractionsSum,
+        reactions: get(curr, 'page_overview', 'video_3s_reactions') ?? videoReactionsSum,
+        comments: get(curr, 'page_overview', 'video_3s_comments') ?? videoCommentsSum,
+        shares: get(curr, 'page_overview', 'video_3s_shares') ?? videoSharesSum,
         followersClose: get(curr, 'page_overview', 'followers_close'),
         videos: videos.map((v) => ({
           id: v.id,
           title: v.titleOrTopic || v.caption || v.externalMediaId,
           publishedAt: v.publishedAt,
-          video3sViews: v.snapshots[0]?.video3sViews ?? null,
+          video3sViews: v.snapshots[0]?.video3sViews ?? v.snapshots[0]?.views ?? null,
           interactions: v.snapshots[0]?.interactions ?? null,
           distribution: v.distribution,
           adInvestmentUsd: v.adInvestments.reduce((s, a) => s + a.amountUsd, 0)
@@ -364,19 +555,29 @@ export async function dashboardRoutes(fastify: FastifyInstance) {
         followsDeltaPct: calcPctVariation(get(curr, 'page_overview', 'follows'), get(prev, 'page_overview', 'follows')),
         followersClose: get(curr, 'page_overview', 'followers_close'),
         dailyViewersSum: get(curr, 'page_overview', 'daily_viewers_sum'),
+        dailyViewersSumDeltaPct: calcPctVariation(
+          get(curr, 'page_overview', 'daily_viewers_sum'),
+          get(prev, 'page_overview', 'daily_viewers_sum')
+        ),
+        linkClicks: get(curr, 'page_overview', 'link_clicks'),
+        linkClicksDeltaPct: calcPctVariation(
+          get(curr, 'page_overview', 'link_clicks'),
+          get(prev, 'page_overview', 'link_clicks')
+        ),
         hasUnfollowsData: get(curr, 'page_overview', 'unfollows') !== null
-      }
+      },
+      dailyBusinessSuite: buildDailyBusinessSuiteCards('facebook', monthKey, fbDailyRows, curr, prev)
     };
   });
 
   fastify.get<{ Querystring: { month?: string } }>('/api/dashboard/content', async (req) => {
     const monthKey = req.query.month || '2026-11';
     const prevMonthKey = getPreviousMonthKey(monthKey);
-    const { brand } = await getBrandAndAccounts();
+    const { brand } = await getActiveBrandAndAccounts();
 
     const [items, prevItems, cronopost, prevCronopostCount, creators] = await Promise.all([
       prisma.contentItem.findMany({
-        where: { monthKey },
+        where: { monthKey, socialAccount: { isActive: true } },
         include: {
           socialAccount: true,
           creator: true,
@@ -387,7 +588,7 @@ export async function dashboardRoutes(fastify: FastifyInstance) {
         orderBy: { publishedAt: 'desc' }
       }),
       prisma.contentItem.findMany({
-        where: { monthKey: prevMonthKey },
+        where: { monthKey: prevMonthKey, socialAccount: { isActive: true } },
         include: {
           socialAccount: true,
           creator: true,
@@ -567,9 +768,9 @@ export async function dashboardRoutes(fastify: FastifyInstance) {
   fastify.get<{ Querystring: { month?: string; year?: string } }>('/api/dashboard/grid', async (req) => {
     const monthKey = req.query.month || '2026-11';
     const year = req.query.year || monthKey.split('-')[0] || '2026';
-    const { brand, igAccount, fbAccount } = await getBrandAndAccounts();
+    const { brand, igAccount, fbAccount } = await getActiveBrandAndAccounts();
 
-    const [goals, currIgRows, allYearMetrics, nextMonthGoals] = await Promise.all([
+    const [goals, currIgRows, allYearMetrics, nextMonthGoals, closureDetail, yearClosures] = await Promise.all([
       prisma.monthlyGoal.findMany({
         where: { brandId: brand.id, monthKey },
         orderBy: { createdAt: 'asc' }
@@ -583,7 +784,9 @@ export async function dashboardRoutes(fastify: FastifyInstance) {
           brandId: brand.id,
           monthKey: monthKey === `${year}-12` ? `${Number(year) + 1}-01` : `${year}-${String(Number(monthKey.split('-')[1]) + 1).padStart(2, '0')}`
         }
-      })
+      }),
+      getMonthClosureDetail(monthKey),
+      listYearClosures(year, brand.id)
     ]);
 
     const igMap = toMetricMap(currIgRows);
@@ -642,29 +845,46 @@ export async function dashboardRoutes(fastify: FastifyInstance) {
       return { ...def, cells };
     });
 
+    const closuresByMonth: Record<string, { isLocked: boolean; lockedAt: string | null; notes: string | null }> = {};
+    for (const c of yearClosures) {
+      closuresByMonth[c.monthKey] = {
+        isLocked: c.isLocked,
+        lockedAt: c.lockedAt ? c.lockedAt.toISOString() : null,
+        notes: c.notes ?? null
+      };
+    }
+
     return {
       monthKey,
       year,
       goalsTable,
       nextMonthGoals,
-      annualGrid
+      annualGrid,
+      closureDetail,
+      closuresByMonth
     };
   });
 
   fastify.get<{ Querystring: { year?: string } }>('/api/dashboard/coverage', async (req) => {
     const year = req.query.year || '2026';
-    const { brand } = await getBrandAndAccounts();
+    const { brand, igAccount, fbAccount } = await getActiveBrandAndAccounts();
+    const activeIds = [igAccount?.id, fbAccount?.id].filter(Boolean) as string[];
 
-    const [metrics, extractions, discrepancies] = await Promise.all([
-      prisma.monthlyAccountMetric.findMany({ where: { monthKey: { startsWith: `${year}-` } } }),
+    const [metrics, extractions, discrepancies, yearClosures] = await Promise.all([
+      prisma.monthlyAccountMetric.findMany({
+        where: { monthKey: { startsWith: `${year}-` }, socialAccountId: { in: activeIds } }
+      }),
       prisma.rawExtraction.findMany({ orderBy: { extractedAt: 'desc' }, take: 25 }),
-      prisma.dataDiscrepancy.findMany({ where: { brandId: brand.id }, orderBy: { monthKey: 'desc' } })
+      prisma.dataDiscrepancy.findMany({ where: { brandId: brand.id }, orderBy: { monthKey: 'desc' } }),
+      listYearClosures(year, brand.id)
     ]);
 
+    const closureMap = new Map(yearClosures.map((c) => [c.monthKey, c]));
     const months = Array.from({ length: 12 }, (_, i) => `${year}-${String(i + 1).padStart(2, '0')}`);
     const coverageMatrix = months.map((mKey) => {
       const igRows = metrics.filter((m) => m.monthKey === mKey && m.platform === 'instagram');
       const fbRows = metrics.filter((m) => m.monthKey === mKey && m.platform === 'facebook');
+      const cRow = closureMap.get(mKey);
 
       const summarize = (rows: typeof metrics) => {
         if (rows.length === 0 || rows.every((r) => r.dataStatus === 'no_data')) {
@@ -678,6 +898,11 @@ export async function dashboardRoutes(fastify: FastifyInstance) {
       return {
         monthKey: mKey,
         label: formatMonthShortEs(mKey),
+        closure: {
+          isLocked: Boolean(cRow?.isLocked),
+          lockedAt: cRow?.lockedAt ? cRow.lockedAt.toISOString() : null,
+          notes: cRow?.notes ?? null
+        },
         instagram: summarize(igRows),
         facebook: summarize(fbRows)
       };

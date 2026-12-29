@@ -24,6 +24,7 @@ model Brand {
   monthlyGoals   MonthlyGoal[]
   cronopostRows  CronopostEntry[]
   auditNotes     DataDiscrepancy[]
+  monthlyClosures MonthlyClosure[]
 }
 
 model SocialAccount {
@@ -42,6 +43,9 @@ model SocialAccount {
   monthlyMetrics    MonthlyAccountMetric[]
   contentItems      ContentItem[]
   demographics      AudienceDemographic[]
+  dailyMetrics      DailyAccountMetric[]
+  dailyAudience     DailyAudienceSnapshot[]
+  conflicts         MetricConflict[]
 
   @@unique([platform, externalAccountId])
   @@index([brandId, platform])
@@ -100,8 +104,9 @@ model MonthlyAccountMetric {
   metricValue     Float?        // Null cuando el estado es "no_data" (S/D)
   unit            String        @default("count") // "count" | "percent"
   dataStatus      String        @default("real") // "real" | "partial" | "no_data" | "discrepancy"
-  sourceSystem    String        // "meta_api" | "csv_business_suite" | "manual" | "report_pdf_reference"
-  extractionId    String?
+  sourceSystem      String        // "meta_api" | "csv_business_suite" | "manual" | "report_pdf_reference"
+  definitionVersion String?       // Trazabilidad v3: versión API / métrica exacta consultada
+  extractionId      String?
   extraction      RawExtraction? @relation(fields: [extractionId], references: [id], onDelete: SetNull)
   notes           String?
   createdAt       DateTime      @default(now())
@@ -268,7 +273,7 @@ model AudienceDemographic {
   socialAccountId  String
   socialAccount    SocialAccount @relation(fields: [socialAccountId], references: [id], onDelete: Cascade)
   monthKey         String        // "2026-11"
-  dimension        String        // "gender" | "age" | "country" | "language" | "active_hours"
+  dimension        String        // "age" | "gender" | "country" | "city" | "language" | "active_hours"
   segmentKey       String        // ej. "35-44", "Mujeres", "Ecuador", "Martes, miércoles y domingos"
   percentage       Float?
   countValue       Int?          // Solo si existe recuento real comparable
@@ -297,4 +302,167 @@ model DataDiscrepancy {
   updatedAt   DateTime @updatedAt
 
   @@index([brandId, monthKey])
+}
+
+// Serie diaria persistente (permite reconstrucción día tras día y corte 02:00 AM Ecuador)
+model DailyAccountMetric {
+  id                String         @id @default(cuid())
+  socialAccountId   String
+  socialAccount     SocialAccount  @relation(fields: [socialAccountId], references: [id], onDelete: Cascade)
+  metricDate        String         // "YYYY-MM-DD" en America/Guayaquil (snapshots <=01:59 AM van al día previo)
+  monthKey          String         // "YYYY-MM"
+  platform          String         // "instagram" | "facebook"
+  sourceScope       String         // "account_panel" | "page_overview" | "video_3s_daily"
+  metricKey         String         // "views" | "daily_reach" | "interactions" | "profile_visits" | "followers_close" | "follows" | "unfollows" | "net_growth" | "bio_link_taps" | "views_followers" | "views_non_followers" | "reels_views_approx" | "posts_views" | "stories_views" | "reels_interactions_approx" | "video_3s_views"
+  metricValue       Float?
+  unit              String         @default("count")
+  sourceSystem      String         @default("meta_api")
+  definitionVersion String?
+  extractionRunId   String?
+  extractionRun     ExtractionRun? @relation(fields: [extractionRunId], references: [id], onDelete: SetNull)
+  capturedAt        DateTime       @default(now())
+  updatedAt         DateTime       @updatedAt
+
+  @@unique([socialAccountId, metricDate, sourceScope, metricKey])
+  @@index([monthKey, platform])
+  @@index([metricDate])
+}
+
+// Snapshot diario de demografía IG (Meta API solo da last_30_days, esto construye el archivo histórico propio)
+model DailyAudienceSnapshot {
+  id               String        @id @default(cuid())
+  socialAccountId  String
+  socialAccount    SocialAccount @relation(fields: [socialAccountId], references: [id], onDelete: Cascade)
+  capturedDate     String        // "YYYY-MM-DD" operativa (corte <=01:59 AM atribuido al día previo)
+  monthKey         String        // "YYYY-MM"
+  dimension        String        // "age" | "gender" | "country" | "city"
+  segmentKey       String
+  percentage       Float?
+  countValue       Int?
+  denominatorTotal Int?
+  sourceSystem     String        @default("meta_api")
+  extractionRunId  String?
+  createdAt        DateTime      @default(now())
+  updatedAt        DateTime      @updatedAt
+
+  @@unique([socialAccountId, capturedDate, dimension, segmentKey])
+  @@index([monthKey])
+  @@index([capturedDate])
+}
+
+// Configuración persistida en BD para sobrevivir reinicios/deploys en Railway y Render
+model SyncScheduleConfig {
+  id                   String   @id @default("default")
+  isEnabled            Boolean  @default(true)
+  syncScope            String   @default("snapshots_only") // "snapshots_only" | "full_current_month"
+  timezone             String   @default("America/Guayaquil")
+  windowStartMinute    Int      @default(0)   // 00:00 AM Ecuador
+  windowEndMinute      Int      @default(120) // 02:00 AM Ecuador
+  cutoffHour           Int      @default(2)   // Extracciones antes de 02:00 AM se atribuyen al día previo
+  retryIntervalMinutes Int      @default(10)  // Reintento cada 10 min ante cualquier error
+  rollingLookbackDays  Int      @default(3)   // Días recientes IG/FB a refrescar en automático (absorbe retardo 48h Meta)
+  graphVersion         String   @default("v22.0")
+  pageId               String?
+  igAccountId          String?
+  encryptedToken       String?  // Cifrado AES-256-GCM en BD
+  tokenHint            String?
+  cronSecretHint       String?
+  encryptedCronSecret  String?
+  updatedAt            DateTime @updatedAt
+  updatedByUserId      String?  // Reservado Fase 2 (RBAC)
+}
+
+// Historial de corridas (automáticas, reintentos, catch-up, cron externo o manuales)
+model ExtractionRun {
+  id                 String                 @id @default(cuid())
+  triggerType        String                 // "scheduled" | "retry" | "catchup" | "external_cron" | "manual"
+  operationalDate    String                 // "YYYY-MM-DD" efectiva tras corte 02:00 AM
+  monthKey           String                 // "YYYY-MM"
+  periodStart        String
+  periodEnd          String
+  platformsJson      String                 @default("[\"instagram\",\"facebook\"]")
+  status             String                 @default("running") // "running" | "success" | "partial" | "failed"
+  retryAttempt       Int                    @default(0)
+  nextRetryAt        DateTime?
+  metricsSynced      Int                    @default(0)
+  dailyMetricsSynced Int                    @default(0)
+  itemsSynced        Int                    @default(0)
+  conflictsCreated   Int                    @default(0)
+  warningsCount      Int                    @default(0)
+  errorCount         Int                    @default(0)
+  summaryMessage     String?
+  startedAt          DateTime               @default(now())
+  finishedAt         DateTime?
+  lockedUntil        DateTime?
+  triggeredByUserId  String?                // Reservado Fase 2 (RBAC)
+
+  logs               SyncLogEntry[]
+  dailyMetrics       DailyAccountMetric[]
+  conflicts          MetricConflict[]
+
+  @@index([operationalDate, status])
+  @@index([startedAt])
+}
+
+// Bitácora detallada de errores y mensajes por cada corrida (sanitizada sin secretos)
+model SyncLogEntry {
+  id         String        @id @default(cuid())
+  runId      String
+  run        ExtractionRun @relation(fields: [runId], references: [id], onDelete: Cascade)
+  level      String        @default("info") // "info" | "warn" | "error"
+  platform   String        @default("system") // "instagram" | "facebook" | "system"
+  step       String
+  message    String
+  detailJson String?
+  createdAt  DateTime      @default(now())
+
+  @@index([runId, createdAt])
+  @@index([level, createdAt])
+}
+
+// Conflictos entre dato manual/CSV existente y nuevo dato de Meta API para elección explícita del usuario
+model MetricConflict {
+  id                  String         @id @default(cuid())
+  socialAccountId     String
+  socialAccount       SocialAccount  @relation(fields: [socialAccountId], references: [id], onDelete: Cascade)
+  extractionRunId     String?
+  extractionRun       ExtractionRun? @relation(fields: [extractionRunId], references: [id], onDelete: SetNull)
+  targetType          String         // "monthly_metric" | "audience_demographic"
+  platform            String
+  monthKey            String
+  sourceScope         String         // scope de métrica o dimensión de audiencia
+  metricKey           String         // metricKey o segmentKey
+  metricLabel         String
+  existingValue       Float?
+  existingSource      String         // "manual" | "csv_business_suite" | "report_pdf_reference"
+  existingExplanation String
+  incomingValue       Float?
+  incomingSource      String         @default("meta_api")
+  incomingExplanation String
+  incomingDefinition  String?
+  status              String         @default("pending") // "pending" | "kept_existing" | "accepted_incoming"
+  resolutionNote      String?
+  resolvedByUserId    String?
+  resolvedAt          DateTime?
+  createdAt           DateTime       @default(now())
+  updatedAt           DateTime       @updatedAt
+
+  @@unique([socialAccountId, targetType, monthKey, sourceScope, metricKey])
+  @@index([status, monthKey])
+}
+
+// Preparación Fase 2 (v3): candado de cierre mensual para evitar mutaciones sobre reportes aprobados
+model MonthlyClosure {
+  id             String    @id @default(cuid())
+  brandId        String
+  brand          Brand     @relation(fields: [brandId], references: [id], onDelete: Cascade)
+  monthKey       String
+  isLocked       Boolean   @default(false)
+  lockedAt       DateTime?
+  lockedByUserId String?
+  notes          String?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  @@unique([brandId, monthKey])
 }

@@ -1,8 +1,10 @@
 import React, { useState } from 'react';
-import { Edit3, Plus } from 'lucide-react';
+import { Download, Edit3, FileSpreadsheet, Lock, Plus } from 'lucide-react';
 import { ReportSectionHeader } from '../components/ReportSectionHeader';
 import { InsightStrip } from '../components/InsightStrip';
+import { MonthClosureCard } from '../components/MonthClosureCard';
 import { api } from '../api/client';
+import { downloadExportFile } from '../utils/download';
 import { formatDecimalEs, formatIntEs, formatMonthTitleEs, formatPctEs } from '../utils/formatters';
 
 interface ObjectivesGridViewProps {
@@ -30,6 +32,7 @@ export const ObjectivesGridView: React.FC<ObjectivesGridViewProps> = ({
   if (!data) return null;
 
   const currTitle = formatMonthTitleEs(monthKey);
+  const isLocked = Boolean(data.closureDetail?.isLocked);
 
   const handleSaveGoal = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -59,6 +62,12 @@ export const ObjectivesGridView: React.FC<ObjectivesGridViewProps> = ({
 
   return (
     <div className="space-y-10">
+      <MonthClosureCard
+        monthKey={monthKey}
+        closureDetail={data.closureDetail}
+        onUpdated={onRefresh}
+      />
+
       {/* TABLA EXACTA DE CUMPLIMIENTO DE METAS (Captura del usuario + Slide 4) */}
       <section>
         <ReportSectionHeader
@@ -67,13 +76,29 @@ export const ObjectivesGridView: React.FC<ObjectivesGridViewProps> = ({
           subtitle="Objetivos definidos antes de publicar; resultados calculados automáticamente desde la base normalizada."
           showMiniGoldBar={false}
           rightSlot={
-            <button
-              type="button"
-              onClick={() => setEditingGoal((v) => !v)}
-              className="inline-flex items-center gap-1.5 rounded border border-[#123D80] px-3 py-1.5 text-xs font-semibold text-[#123D80] hover:bg-[#EFF4FA]"
-            >
-              <Plus className="h-3.5 w-3.5" /> Configurar / editar meta
-            </button>
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                onClick={() =>
+                  void downloadExportFile(
+                    api.exportExcelUrl(monthKey, data.year),
+                    `Fideos_Sumesa_Analitica_${monthKey}.xlsx`
+                  )
+                }
+                className="inline-flex items-center gap-1.5 rounded border border-[#123D80]/40 bg-[#EFF4FA] px-3 py-1.5 text-xs font-semibold text-[#092D63] hover:bg-[#E5ECF6]"
+              >
+                <FileSpreadsheet className="h-3.5 w-3.5 text-[#123D80]" /> Excel mes (.xlsx)
+              </button>
+              <button
+                type="button"
+                disabled={isLocked}
+                title={isLocked ? 'Mes cerrado: reabre para configurar metas' : undefined}
+                onClick={() => setEditingGoal((v) => !v)}
+                className="inline-flex items-center gap-1.5 rounded border border-[#123D80] px-3 py-1.5 text-xs font-semibold text-[#123D80] hover:bg-[#EFF4FA] disabled:opacity-50"
+              >
+                <Plus className="h-3.5 w-3.5" /> {isLocked ? 'Metas bloqueadas' : 'Configurar / editar meta'}
+              </button>
+            </div>
           }
         />
 
@@ -188,8 +213,10 @@ export const ObjectivesGridView: React.FC<ObjectivesGridViewProps> = ({
                     <td className="px-5 py-3.5 text-right">
                       <button
                         type="button"
+                        disabled={isLocked}
+                        title={isLocked ? 'Mes cerrado: reabre para editar' : undefined}
                         onClick={() => quickOpenGoal(g)}
-                        className="inline-flex items-center gap-1 text-xs font-semibold text-[#123D80] hover:underline"
+                        className="inline-flex items-center gap-1 text-xs font-semibold text-[#123D80] hover:underline disabled:opacity-40"
                       >
                         <Edit3 className="h-3.5 w-3.5" /> Editar
                       </button>
@@ -215,6 +242,20 @@ export const ObjectivesGridView: React.FC<ObjectivesGridViewProps> = ({
           title={`Grid mensual de indicadores · ${data.year}`}
           subtitle="Explora la evolución mes por mes (haz clic en cualquier columna mensual para ver el detalle de ese mes). Celdas sin datos se mantienen en S/D."
           showMiniGoldBar={false}
+          rightSlot={
+            <button
+              type="button"
+              onClick={() =>
+                void downloadExportFile(
+                  api.exportCsvUrl('annual_grid', monthKey, data.year),
+                  `sumesa_grid_anual_${data.year}.csv`
+                )
+              }
+              className="inline-flex items-center gap-1.5 rounded border border-[#123D80] bg-white px-3 py-1.5 text-xs font-semibold text-[#123D80] hover:bg-[#EFF4FA]"
+            >
+              <Download className="h-3.5 w-3.5" /> CSV Grid Anual ({data.year})
+            </button>
+          }
         />
 
         <div className="sumesa-card overflow-x-auto border border-[#DEDEDE]">
@@ -225,15 +266,18 @@ export const ObjectivesGridView: React.FC<ObjectivesGridViewProps> = ({
                 {['Ene', 'Feb', 'Mar', 'Abr', 'May', 'Jun', 'Jul', 'Ago', 'Sep', 'Oct', 'Nov', 'Dic'].map((m, i) => {
                   const mKey = `${data.year}-${String(i + 1).padStart(2, '0')}`;
                   const active = mKey === monthKey;
+                  const closed = Boolean(data.closuresByMonth?.[mKey]?.isLocked);
                   return (
                     <th key={m} className="px-2.5 py-3 text-right font-bold">
                       <button
                         type="button"
                         onClick={() => onSelectMonth(mKey)}
-                        className={`rounded px-1.5 py-0.5 ${
+                        title={closed ? 'Mes cerrado en expediente' : 'Mes abierto'}
+                        className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 ${
                           active ? 'bg-[#FFD02C] text-[#092D63]' : 'hover:underline'
                         }`}
                       >
+                        {closed && <Lock className="h-2.5 w-2.5" />}
                         {m}
                       </button>
                     </th>

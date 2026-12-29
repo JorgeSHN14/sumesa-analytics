@@ -1,11 +1,15 @@
-import React, { useState } from 'react';
-import { CheckCircle2, CloudDownload, FileSpreadsheet, KeyRound, RefreshCw, ShieldAlert, Upload } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { CheckCircle2, CloudDownload, Download, FileSpreadsheet, KeyRound, Lock, RefreshCw, ShieldAlert, Upload } from 'lucide-react';
 import { ReportSectionHeader } from '../components/ReportSectionHeader';
+import { SyncSchedulerPanel } from '../components/SyncSchedulerPanel';
+import { MetricConflictPanel } from '../components/MetricConflictPanel';
 import { api } from '../api/client';
-import { sourceBadgeLabel } from '../utils/formatters';
+import { downloadExportFile } from '../utils/download';
+import { formatMonthTitleEs, sourceBadgeLabel } from '../utils/formatters';
 
 interface SyncImportViewProps {
   metaStatus: any;
+  schedulerStatus?: any;
   coverageData: any;
   monthKey: string;
   onRefreshAll: () => void;
@@ -13,6 +17,7 @@ interface SyncImportViewProps {
 
 export const SyncImportView: React.FC<SyncImportViewProps> = ({
   metaStatus,
+  schedulerStatus,
   coverageData,
   monthKey,
   onRefreshAll
@@ -23,7 +28,7 @@ export const SyncImportView: React.FC<SyncImportViewProps> = ({
     igAccountId: metaStatus?.igAccountId || '',
     accessToken: ''
   });
-  const [syncMode, setSyncMode] = useState<'month' | 'range'>('month');
+  const [syncMode, setSyncMode] = useState<'snapshots_only' | 'month' | 'range'>('snapshots_only');
   const [syncMonth, setSyncMonth] = useState(monthKey);
   const [rangeStart, setRangeStart] = useState(`${monthKey}-01`);
   const [rangeEnd, setRangeEnd] = useState(`${monthKey}-30`);
@@ -34,6 +39,48 @@ export const SyncImportView: React.FC<SyncImportViewProps> = ({
 
   const [apiFeedback, setApiFeedback] = useState<{ type: 'ok' | 'err'; message: string; detail?: any } | null>(null);
   const [busyApi, setBusyApi] = useState(false);
+  const [conflicts, setConflicts] = useState<any[]>([]);
+  const [activeRunId, setActiveRunId] = useState<string | null>(null);
+
+  const loadConflicts = async () => {
+    try {
+      const res = await api.getConflicts('all');
+      setConflicts(res.conflicts || []);
+    } catch {
+      // Ignorar si aún no responde
+    }
+  };
+
+  useEffect(() => {
+    loadConflicts();
+  }, [schedulerStatus?.pendingConflictsCount, schedulerStatus?.latestRunForOpDate?.id]);
+
+  // Sondeo mientras haya una corrida en ejecución en segundo plano (evita timeouts HTTP en Railway/Render)
+  useEffect(() => {
+    const currentRunningId = activeRunId || schedulerStatus?.activeRun?.id || null;
+    if (!currentRunningId) return;
+
+    const timer = setInterval(async () => {
+      try {
+        const res = await api.getRunLogs(currentRunningId);
+        if (res.run && res.run.status !== 'running') {
+          setActiveRunId(null);
+          setBusyApi(false);
+          setApiFeedback({
+            type: res.run.status === 'failed' ? 'err' : 'ok',
+            message: res.run.summaryMessage || `Extracción finalizada con estado ${res.run.status}.`
+          });
+          await loadConflicts();
+          onRefreshAll();
+        }
+      } catch {
+        // Seguir reintentando sondeo
+      }
+    }, 2500);
+
+    return () => clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeRunId, schedulerStatus?.activeRun?.id]);
 
   // CSV Importer state
   const [csvFile, setCsvFile] = useState<File | null>(null);
@@ -58,7 +105,7 @@ export const SyncImportView: React.FC<SyncImportViewProps> = ({
     try {
       await api.saveMetaConfig(configForm);
       setConfigForm((prev) => ({ ...prev, accessToken: '' }));
-      setApiFeedback({ type: 'ok', message: 'Configuración guardada localmente en .env (token oculto en interfaz).' });
+      setApiFeedback({ type: 'ok', message: 'Credenciales Meta guardadas en la base de datos (y ocultas en interfaz).' });
       onRefreshAll();
     } catch (err) {
       setApiFeedback({ type: 'err', message: (err as Error).message });
@@ -94,20 +141,25 @@ export const SyncImportView: React.FC<SyncImportViewProps> = ({
       if (platforms.facebook) selectedPlatforms.push('facebook');
 
       const res = await api.extractFromMeta(
-        syncMode === 'month'
-          ? { monthKey: syncMonth, platforms: selectedPlatforms }
-          : { startDate: rangeStart, endDate: rangeEnd, platforms: selectedPlatforms }
+        syncMode === 'snapshots_only'
+          ? { mode: 'snapshots_only', platforms: selectedPlatforms }
+          : syncMode === 'month'
+            ? { mode: 'custom_range', monthKey: syncMonth, platforms: selectedPlatforms }
+            : { mode: 'custom_range', startDate: rangeStart, endDate: rangeEnd, platforms: selectedPlatforms }
       );
-      setApiFeedback({
-        type: 'ok',
-        message: `Extracción completada (${res.period.startDate} al ${res.period.endDate}): ${res.metricsSynced} métricas y ${res.itemsSynced} publicaciones sincronizadas.`,
-        detail: res
-      });
-      onRefreshAll();
+      if (res.run?.id) {
+        setActiveRunId(res.run.id);
+        setApiFeedback({
+          type: 'ok',
+          message: `Extracción iniciada en segundo plano para fecha operativa ${res.run.operationalDate} (${res.run.periodStart} al ${res.run.periodEnd}).`
+        });
+      } else {
+        setBusyApi(false);
+        onRefreshAll();
+      }
     } catch (err) {
-      setApiFeedback({ type: 'err', message: (err as Error).message });
-    } finally {
       setBusyApi(false);
+      setApiFeedback({ type: 'err', message: (err as Error).message });
     }
   };
 
@@ -168,6 +220,14 @@ export const SyncImportView: React.FC<SyncImportViewProps> = ({
 
   return (
     <div className="space-y-10">
+      <MetricConflictPanel
+        conflicts={conflicts}
+        onResolved={async () => {
+          await loadConflicts();
+          onRefreshAll();
+        }}
+      />
+
       {/* BLOQUE 1: CONEXIÓN META GRAPH API + EXTRACCIÓN */}
       <section className="grid grid-cols-1 gap-8 lg:grid-cols-12">
         <div className="lg:col-span-6 space-y-5">
@@ -182,7 +242,7 @@ export const SyncImportView: React.FC<SyncImportViewProps> = ({
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2 text-sm font-bold text-[#092D63]">
                 <KeyRound className="h-4 w-4 text-[#123D80]" />
-                Credenciales locales (.env)
+                Credenciales Meta (guardadas en base de datos)
               </div>
               <span
                 className={`rounded px-2 py-0.5 text-[11px] font-bold ${
@@ -260,16 +320,26 @@ export const SyncImportView: React.FC<SyncImportViewProps> = ({
             <div className="text-sm font-bold text-[#092D63]">Extracción mes a mes o a demanda</div>
             <div className="flex flex-wrap gap-4 text-xs font-semibold text-[#123D80]">
               <label className="flex items-center gap-1.5">
+                <input type="radio" checked={syncMode === 'snapshots_only'} onChange={() => setSyncMode('snapshots_only')} />
+                Snapshots de hoy ({schedulerStatus?.operationalDate || 'día vigente'}) — Demografía + Ciudades + Seguidores
+              </label>
+              <label className="flex items-center gap-1.5">
                 <input type="radio" checked={syncMode === 'month'} onChange={() => setSyncMode('month')} />
-                Mes completo
+                Mes completo (todas las métricas y piezas)
               </label>
               <label className="flex items-center gap-1.5">
                 <input type="radio" checked={syncMode === 'range'} onChange={() => setSyncMode('range')} />
-                Rango personalizado (auto-divide bloques ≤90 días)
+                Rango personalizado (auto-divide ≤90 días)
               </label>
             </div>
 
-            {syncMode === 'month' ? (
+            {syncMode === 'snapshots_only' ? (
+              <div className="rounded bg-[#EFF4FA] px-3 py-2 text-xs text-[#092D63]">
+                Captura rápida solo de datos sin histórico por fechas (edad, género, países, ciudades y seguidores al cierre) bajo la fecha operativa{' '}
+                <strong>{schedulerStatus?.operationalDate || 'vigente'}</strong>
+                {schedulerStatus?.isBeforeCutoff ? ' (hasta 02:00 AM se guarda en el día previo).' : '.'}
+              </div>
+            ) : syncMode === 'month' ? (
               <input
                 type="month"
                 value={syncMonth}
@@ -304,12 +374,12 @@ export const SyncImportView: React.FC<SyncImportViewProps> = ({
 
             <button
               type="button"
-              disabled={busyApi}
+              disabled={busyApi || Boolean(schedulerStatus?.activeRun)}
               onClick={handleExtractMeta}
-              className="inline-flex items-center gap-2 rounded bg-[#FFD02C] px-4 py-2 text-xs font-bold text-[#092D63] hover:brightness-95"
+              className="inline-flex items-center gap-2 rounded bg-[#FFD02C] px-4 py-2 text-xs font-bold text-[#092D63] hover:brightness-95 disabled:opacity-60"
             >
-              {busyApi ? <RefreshCw className="h-4 w-4 animate-spin" /> : <CloudDownload className="h-4 w-4" />}
-              Extraer datos de Meta API ahora
+              {busyApi || schedulerStatus?.activeRun ? <RefreshCw className="h-4 w-4 animate-spin" /> : <CloudDownload className="h-4 w-4" />}
+              {busyApi || schedulerStatus?.activeRun ? 'Extrayendo en segundo plano...' : 'Extraer datos de Meta API ahora'}
             </button>
 
             {apiFeedback && (
@@ -369,6 +439,12 @@ export const SyncImportView: React.FC<SyncImportViewProps> = ({
           </div>
         </div>
       </section>
+
+      <SyncSchedulerPanel
+        metaStatus={metaStatus}
+        schedulerStatus={schedulerStatus}
+        onRefreshAll={onRefreshAll}
+      />
 
       {/* BLOQUE 2: CARGA PREVIA (CSV + CRONOPOST) */}
       <section className="border-t border-slate-200 pt-8 grid grid-cols-1 gap-8 lg:grid-cols-2">
@@ -532,6 +608,61 @@ export const SyncImportView: React.FC<SyncImportViewProps> = ({
         </div>
       </section>
 
+      {/* CENTRO DE EXPORTACIÓN (EXCEL + CSV INDIVIDUALES v3) */}
+      <section className="border-t border-slate-200 pt-8 space-y-4">
+        <ReportSectionHeader
+          eyebrow="FIDEOS SUMESA / EXPORTACIÓN DE DATOS"
+          title={`Centro de descargas (Excel y CSV) · ${formatMonthTitleEs(monthKey)}`}
+          subtitle="Exporta el libro Excel completo del mes (7 hojas estilizadas) o cualquiera de los CSV individuales compatibles con Meta Business Suite."
+          showMiniGoldBar={false}
+          rightSlot={
+            <button
+              type="button"
+              onClick={() =>
+                void downloadExportFile(
+                  api.exportExcelUrl(monthKey, coverageData?.year || monthKey.slice(0, 4)),
+                  `Fideos_Sumesa_Analitica_${monthKey}.xlsx`
+                )
+              }
+              className="inline-flex items-center gap-2 rounded bg-[#092D63] px-4 py-2 text-xs font-bold text-[#FFD02C] hover:bg-[#123D80]"
+            >
+              <FileSpreadsheet className="h-4 w-4" />
+              Descargar Libro Excel completo (.xlsx)
+            </button>
+          }
+        />
+
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          {[
+            { dataset: 'monthly_summary', label: 'Resumen Mensual (.csv)', desc: 'IG Cuenta + IG Piezas + FB + Metas' },
+            { dataset: 'ig_daily', label: 'IG Diario 6 Cards (.csv)', desc: 'Visualizaciones, Alcance, Interacciones, Clics, Visitas, Seguidores' },
+            { dataset: 'fb_daily', label: 'FB Diario 6 Cards (.csv)', desc: 'Visualizaciones, Espectadores, Interacciones, Clics, Visitas, Seguidores' },
+            { dataset: 'content', label: 'Piezas & Creadores (.csv)', desc: 'Posts, Reels, Videos, Territorios y Pauta' },
+            { dataset: 'cronopost', label: 'Cronopost + KPI (.csv)', desc: 'Grilla editorial vinculada y resultados' },
+            { dataset: 'audience', label: 'Audiencia IG (.csv)', desc: 'Edades, Género, Ubicación y Snapshots' },
+            { dataset: 'annual_grid', label: 'Grid Anual Ene–Dic (.csv)', desc: 'Matriz completa del año y Cierre de mes' }
+          ].map((item) => (
+            <button
+              key={item.dataset}
+              type="button"
+              onClick={() =>
+                void downloadExportFile(
+                  api.exportCsvUrl(item.dataset as any, monthKey, coverageData?.year || monthKey.slice(0, 4)),
+                  `sumesa_${item.dataset}_${item.dataset === 'annual_grid' ? coverageData?.year || monthKey.slice(0, 4) : monthKey}.csv`
+                )
+              }
+              className="sumesa-card flex flex-col justify-between border border-[#DEDEDE] bg-[#EFF4FA]/70 px-4 py-3 text-left hover:bg-[#EFF4FA] transition-colors"
+            >
+              <div className="flex items-center justify-between gap-2 text-xs font-bold text-[#092D63]">
+                <span>{item.label}</span>
+                <Download className="h-3.5 w-3.5 text-[#123D80] shrink-0" />
+              </div>
+              <div className="mt-1 text-[11px] text-[#53677E]">{item.desc}</div>
+            </button>
+          ))}
+        </div>
+      </section>
+
       {/* BLOQUE 3: MATRIZ DE COBERTURA Y AUDITORÍA (Slide 17) */}
       {coverageData && (
         <section className="border-t border-slate-200 pt-8 space-y-6">
@@ -561,6 +692,7 @@ export const SyncImportView: React.FC<SyncImportViewProps> = ({
               <thead className="bg-[#123D80] text-white">
                 <tr>
                   <th className="px-4 py-3 font-bold">Mes</th>
+                  <th className="px-4 py-3 font-bold">Cierre mes</th>
                   <th className="px-4 py-3 font-bold">Instagram · Cobertura</th>
                   <th className="px-4 py-3 font-bold">Instagram · Fuentes</th>
                   <th className="px-4 py-3 font-bold">Facebook · Cobertura</th>
@@ -572,6 +704,17 @@ export const SyncImportView: React.FC<SyncImportViewProps> = ({
                   <tr key={row.monthKey} className="odd:bg-white even:bg-[#EFF4FA]">
                     <td className="px-4 py-2.5 font-bold text-[#092D63]">
                       {row.label} ({row.monthKey})
+                    </td>
+                    <td className="px-4 py-2.5">
+                      {row.closure?.isLocked ? (
+                        <span className="inline-flex items-center gap-1 rounded bg-[#092D63] px-2 py-0.5 text-[10px] font-bold text-[#FFD02C]">
+                          <Lock className="h-2.5 w-2.5" /> Cerrado
+                        </span>
+                      ) : (
+                        <span className="rounded border border-slate-200 bg-white px-2 py-0.5 text-[10px] font-semibold text-[#53677E]">
+                          Abierto
+                        </span>
+                      )}
                     </td>
                     <td className="px-4 py-2.5">
                       <span

@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import ExcelJS from 'exceljs';
 import { parse } from 'csv-parse/sync';
 import { prisma } from '../db';
+import { assertNoLockedMonths, getLockedMonthsSet } from './closureService';
 
 const SPANISH_MONTHS: Record<string, string> = {
   ene: '01', enero: '01',
@@ -439,6 +440,14 @@ export async function importCronopostFile(params: {
   }
 
   const brand = await prisma.brand.findFirst({ where: { slug: 'fideos-sumesa' } });
+  const detectedMonths = Object.keys(monthBreakdown);
+  const lockedSet = await getLockedMonthsSet(brand?.id, detectedMonths);
+  const lockedMonthsFound = detectedMonths.filter((m) => lockedSet.has(m));
+  if (lockedMonthsFound.length > 0) {
+    warnings.push(
+      `Mes(es) cerrado(s) en expediente (${lockedMonthsFound.join(', ')}): debes reabrir el cierre mensual antes de importar filas del Cronopost para esos meses.`
+    );
+  }
   const existingEntries = brand
     ? await prisma.cronopostEntry.findMany({ where: { brandId: brand.id } })
     : [];
@@ -490,6 +499,7 @@ export async function importCronopostFile(params: {
   }
 
   if (!brand) throw new Error('Marca base Fideos Sumesa no encontrada.');
+  await assertNoLockedMonths(detectedMonths, 'Importar Cronopost');
 
   await prisma.rawExtraction.create({
     data: {

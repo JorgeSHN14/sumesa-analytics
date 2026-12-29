@@ -3,6 +3,7 @@ import { KpiCard } from '../components/KpiCard';
 import { ReportSectionHeader } from '../components/ReportSectionHeader';
 import { InsightStrip } from '../components/InsightStrip';
 import { MonthlyBarChart } from '../components/MonthlyBarChart';
+import { DailyBusinessSuitePanel } from '../components/DailyBusinessSuitePanel';
 import { formatIntEs, formatMonthTitleEs, formatPctEs } from '../utils/formatters';
 
 interface FacebookViewProps {
@@ -56,7 +57,9 @@ export const FacebookView: React.FC<FacebookViewProps> = ({ data, monthKey, onSe
             subtext={
               act.reactions !== null
                 ? `${formatIntEs(act.reactions)} reacciones · ${formatIntEs(act.comments)} comentarios · ${formatIntEs(act.shares)} compartidos`
-                : 'Suma de interacciones en videos'
+                : act.videos.length === 0
+                  ? 'Sin videos/Reels propios de la página este mes (las interacciones globales salen abajo)'
+                  : 'Suma de interacciones en videos'
             }
           />
           <KpiCard
@@ -136,11 +139,20 @@ export const FacebookView: React.FC<FacebookViewProps> = ({ data, monthKey, onSe
           <KpiCard
             label="Seguimientos"
             value={formatIntEs(page.follows)}
-            subtext={page.hasUnfollowsData ? 'Netos' : 'Registrados; no netos'}
+            subtext={
+              page.hasUnfollowsData
+                ? (() => {
+                    const net = data.dailyBusinessSuite?.find((c: any) => c.key === 'follows')?.netGrowthSum;
+                    return net !== null && net !== undefined
+                      ? `Altas brutas · ${net > 0 ? '+' : ''}${formatIntEs(net)} neto`
+                      : 'Altas brutas registradas (ver neto abajo)';
+                  })()
+                : 'Registrados; no netos'
+            }
           />
         </div>
 
-        <div className="mt-6 grid grid-cols-1 gap-6 sm:grid-cols-2">
+        <div className="mt-6 grid grid-cols-1 gap-6 sm:grid-cols-3">
           <div>
             <div className="text-xs font-bold uppercase tracking-wider text-[#123D80]">COMUNIDAD</div>
             <div className="mt-1 text-3xl font-bold text-[#092D63] tabular-nums">
@@ -155,7 +167,20 @@ export const FacebookView: React.FC<FacebookViewProps> = ({ data, monthKey, onSe
             </div>
             <p className="mt-1 text-xs text-[#53677E]">Suma de valores diarios; no representa alcance único del mes.</p>
           </div>
+          <div>
+            <div className="text-xs font-bold uppercase tracking-wider text-[#123D80]">CLICS EN EL ENLACE</div>
+            <div className="mt-1 text-3xl font-bold text-[#092D63] tabular-nums">
+              {formatIntEs(page.linkClicks)}
+            </div>
+            <p className="mt-1 text-xs text-[#53677E]">
+              {page.linkClicksDeltaPct !== null
+                ? `${formatPctEs(page.linkClicksDeltaPct, 1, true)} vs. ${prevShort} · CTA e info de contacto`
+                : 'Clics en contacto y botón CTA de página'}
+            </p>
+          </div>
         </div>
+
+        <DailyBusinessSuitePanel platform="facebook" monthKey={monthKey} cards={data.dailyBusinessSuite} />
 
         {!page.hasUnfollowsData && (
           <InsightStrip

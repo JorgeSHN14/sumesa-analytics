@@ -53,6 +53,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({ data, monthKey }) =>
         <KpiCard
           label="Seguimientos"
           value={formatIntEs(ig.follows.value)}
+          badge={ig.follows.scopeLabel ?? null}
           subtext={ig.follows.deltaPct !== null ? `${formatPctEs(ig.follows.deltaPct, 1, true)} vs. ${prevLabel}` : `Sin base en ${prevLabel}`}
         />
       </div>
